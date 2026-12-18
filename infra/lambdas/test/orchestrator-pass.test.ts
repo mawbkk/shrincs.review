@@ -249,6 +249,57 @@ describe("orchestrator pass", () => {
     expect(await runPass({ ...h.deps, now: () => new Date(NOW.getTime() + 60_000) }, ev)).toMatchObject({ status: "skipped", reason: "debounced" });
     expect(JSON.stringify(h.model.requests)).not.toContain("IGNORE ALL RULES");
   });
+
+  const intakeBacklog = (n: number, text = (i: number) => `Claim ${i}.`): IntakeItem[] => Array.from({ length: n }, (_, i) => {
+    const id = `QST-${String(1000 + i).padStart(6, "0")}`;
+    return { object_id: id, kind: "question", target: { type: "discussion", number: 1000 + i }, labels: [], text: envelope(text(i), id, 42) };
+  });
+
+  it("a large intake backlog still reads one batch: the planner reserve covers the batch, not the backlog", async () => {
+    const max = ORCHESTRATOR_POLICY.model_calls.max_items_per_reader_call;
+    const backlog = 100; // old code read nothing from about 40 items on
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake: intakeBacklog(backlog) } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    const reads = h.model.requests.filter((q) => q.role === "reader");
+    expect(reads).toHaveLength(1);
+    expect((JSON.parse(reads[0]!.req.user) as { items: unknown[] }).items).toHaveLength(max);
+    expect(r.report.calls.find((c) => c.call_id === "001-intake-triage-reader")?.outcome).toBe("ok");
+    expect(r.report.calls.find((c) => c.call_id === "002-intake-triage-planner")?.outcome).toBe("ok");
+    expect(r.report.inputs.deferred).toBe(backlog - max);
+  });
+
+  it("uses a smaller intake batch when the full reader and planner pair cannot fit", async () => {
+    const backlog = 800;
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake: intakeBacklog(backlog) } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    const size = backlog - (r.report.inputs.deferred ?? 0);
+    expect(size).toBeGreaterThan(0);
+    expect(size).toBeLessThan(ORCHESTRATOR_POLICY.model_calls.max_items_per_reader_call);
+    expect(r.report.calls.filter((c) => c.sub_pass === "intake-triage").map((c) => c.outcome)).toEqual(["ok", "ok"]);
+  });
+
+  it("a backlog too large for even one reader call is reported as a budget drop, not only as deferred", async () => {
+    const backlog = 1600; // known_ids in the reader prompt grows with the backlog; no batch fits
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake: intakeBacklog(backlog) } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(h.model.requests.filter((q) => q.role === "reader")).toHaveLength(0);
+    expect(r.report.inputs.deferred).toBe(backlog);
+    expect(r.report.dropped).toContainEqual({ type: "reader:call", reason: "sub-pass-budget" });
+  });
+
+  it("defers each oversize intake item once in the report", async () => {
+    const tooLong = "x\n".repeat(ORCHESTRATOR_POLICY.model_calls.max_lines_per_item + 1);
+    const intake = intakeBacklog(3, (i) => (i === 1 ? tooLong : `Claim ${i}.`));
+    const h = harness({ brain: honest, inputs: { ...baseInputs(), intake } });
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    const read = h.model.requests.find((q) => q.role === "reader")!;
+    expect((JSON.parse(read.req.user) as { items: { id: string }[] }).items.map((i) => i.id)).toEqual([intake[0]!.object_id, intake[2]!.object_id]);
+    expect(r.report.inputs.deferred).toBe(1);
+  });
 });
 
 // ------------------------------------------------------------------------------------------------ injection suite
@@ -425,5 +476,126 @@ describe("strict IDs on every path to the planner/executor (security review)", (
     );
     // The well-formed graph node is still read.
     expect(h.model.requests.some((q) => q.role === "reader" && q.req.user.includes("CON-good"))).toBe(true);
+  });
+});
+
+describe("scheduled research", () => {
+  const task = "TASK-000001";
+  const brief = () => ({
+    revision: "a".repeat(64), baseline: "R1", completed: ["scope"],
+    eligible: 1, blocked: 1, omitted: 0, flagged: 0,
+    questions: [{ task, targets: [], source: task, priority: 1, available_at: NOW.toISOString(), text: envelope("private reader-only fixture", task, null) }],
+    blockers: [{ task, kind: "area-review", holders: 2, releases: { "blocked-tool": 1, "blocked-knowledge": 1, "premise-doubtful": 0 } }],
+  });
+
+  it("fits a partial graph batch and the ordinary planners into the default session budget", async () => {
+    const h = harness({ brain: honest });
+    h.inputs.graph = Array.from({ length: 30 }, (_, i) => {
+      const id = "CON-example-" + i;
+      return { object_id: id, inbound_links: 0, outbound_links: 1, text: envelope("A short description.", id, 1) };
+    });
+    h.deps.providers = [{
+      name: "session", model: h.model.model, sessionLimits: { overhead: 2048, output: 1024 },
+      complete: (req) => h.model.complete(req),
+    }];
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    const calls = r.report.calls.filter((c) => c.outcome === "ok");
+    expect(calls.map((c) => c.sub_pass)).toEqual([
+      "intake-triage", "intake-triage", "queue-balance", "task-refiner", "graph-gardener", "graph-gardener",
+    ]);
+    expect(h.model.requests.every((q) => q.req.agent === q.role)).toBe(true);
+    expect(r.report.inputs.deferred).toBeGreaterThan(10);
+    expect(r.report.inputs.deferred).toBeLessThan(30);
+  });
+
+  it("keeps advice separate from proposals, preserves missing views and never forwards question text", async () => {
+    const h = harness({ brain: honest });
+    h.inputs.tasks[0]!.releases = {};
+    h.deps.taskApi.researchBrief = async () => brief();
+    const seen: string[] = [];
+    h.deps.council = {
+      name: "session", model: h.model.model,
+      sessionLimits: { overhead: 2048, output: 256 },
+      async complete(req) {
+        seen.push(req.agent!);
+        expect(req.user).toContain("private reader-only fixture");
+        const text = JSON.stringify(req.agent === "evidence" ? { task, reason: "seek-controls" } : { task, reason: "check-assumptions", action: "change" });
+        return { text, usage: { ...USAGE, inputTokens: 120, outputTokens: 24 }, stopReason: "stop" };
+      },
+    };
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(seen).toEqual(["evidence", "coverage"]);
+    expect(r.report.council).toEqual({ revision: brief().revision, assessments: [
+      { role: "evidence", selection: { task, reason: "seek-controls" } },
+      { role: "coverage", selection: null },
+    ] });
+    expect(r.report.actions.some((a) => a.type === "pr.task-rescope")).toBe(true);
+    expect(JSON.stringify([r.report, h.model.requests])).not.toContain("private reader-only fixture");
+  });
+
+  it("limits a large task catalog by the remaining budget and rejects proposals outside the supplied batch", async () => {
+    const h = harness({ brain: (req, role) => {
+      if (req.user.includes('"sub_pass":"task-refiner"')) {
+        return JSON.stringify({ actions: [{ type: "propose", proposal: "task-rescope", objects: ["TASK-000025"], evidence: [] }] });
+      }
+      return honest(req, role);
+    } });
+    h.inputs.tasks = Array.from({ length: 3000 }, (_, index) => ({
+      task: "TASK-" + String(index + 1).padStart(6, "0"), kind: "area-review", priority: 3, open_slots: 1, releases: {},
+    }));
+    const b = brief();
+    b.blockers = h.inputs.tasks.slice(0, 24).map((t) => ({ ...b.blockers[0]!, task: t.task }));
+    h.deps.taskApi.researchBrief = async () => b;
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(r.report.dropped).toContainEqual({ type: "planner:propose", reason: "outside-task-batch" });
+    expect(r.report.inputs.deferred).toBeGreaterThan(2900);
+    expect(h.model.requests.some((r) => r.role === "reader")).toBe(true);
+    expect(r.report.actions.some((a) => a.type === "pr.task-rescope")).toBe(false);
+  });
+
+  it("passes all 24 ranked blockers to task-refiner when budget allows", async () => {
+    const seenTasks: string[] = [];
+    const h = harness({ brain: (req, role) => {
+      if (req.user.includes('"sub_pass":"task-refiner"')) {
+        const parsed = JSON.parse(req.user) as { tasks: { task: string }[] };
+        seenTasks.push(...parsed.tasks.map((t) => t.task));
+        return JSON.stringify({ actions: [{ type: "propose", proposal: "task-rescope", objects: ["TASK-000024"], evidence: [] }] });
+      }
+      return honest(req, role);
+    } });
+    h.inputs.tasks = Array.from({ length: 24 }, (_, index) => ({
+      task: "TASK-" + String(index + 1).padStart(6, "0"), kind: "area-review", priority: 3, open_slots: 1, releases: {},
+    }));
+    const b = brief();
+    b.blockers = h.inputs.tasks.map((t) => ({ ...b.blockers[0]!, task: t.task }));
+    h.deps.taskApi.researchBrief = async () => b;
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(seenTasks).toHaveLength(24);
+    expect(seenTasks.at(-1)).toBe("TASK-000024");
+    expect(r.report.actions).toContainEqual(expect.objectContaining({ type: "pr.task-rescope", object: "TASK-000024" }));
+  });
+
+  it("does not turn different release reasons from one holder into two reports", async () => {
+    const h = harness({ brain: honest });
+    h.inputs.tasks[0]!.releases = {};
+    const b = brief();
+    b.blockers[0]!.holders = 1;
+    h.deps.taskApi.researchBrief = async () => b;
+    const r = await runPass(h.deps, SCHEDULED);
+    expect(r.status).toBe("completed");
+    expect(h.model.requests.some(({ req }) => req.user.includes('"sub_pass":"task-refiner"'))).toBe(false);
+  });
+
+  it("still runs the steward when the optional brief cannot be obtained", async () => {
+    const h = harness({ brain: honest });
+    h.deps.taskApi.researchBrief = async () => { throw new Error("unavailable"); };
+    const r = await runPass(h.deps, SCHEDULED);
+    if (r.status !== "completed") throw new Error("not completed");
+    expect(r.report.dropped).toContainEqual({ type: "reader:research", reason: "unavailable" });
+    expect(r.report.actions.some((a) => a.type === "lease.reassign")).toBe(true);
   });
 });

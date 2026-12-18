@@ -5,11 +5,13 @@ import JoinLine from "../components/JoinLine.astro";
 import { policy, protocol } from "../lib/data.ts";
 import { blobUrl, config } from "../lib/config.ts";
 import { MCP_JSON_CONFIG, MCP_SETUP_LINES } from "../lib/agent-context.ts";
-import { EXCEPTION_ISSUE_URL, EXCEPTION_LINE, GITHUB_APP, MODES, STATUS_LINES, entryBarSentence, recheckPerDay, tierRuleSentences } from "../lib/onboarding.ts";
+import { EXCEPTION_ISSUE_URL, EXCEPTION_LINE, GITHUB_APP, MODES, STATUS_LINES, entryBar, entryBarSentence, newAccountSentence, recheckPerDay, tierRuleSentences } from "../lib/onboarding.ts";
 import { tierLabel } from "../lib/limits.ts";
 
 const tiers = policy.tiers.tiers;
 const tierRules = tierRuleSentences();
+const hasEntryBar = Boolean((entryBar.account_age_days ?? 0) > 0 || (entryBar.min_contributions ?? 0) > 0 || (entryBar.min_distinct_months ?? 0) > 0);
+const newAcct = newAccountSentence();
 const pubkey = protocol.minisign.pubkey;
 // "On this page": the eight parts under the join line, in page order. A plain list of anchors beside the text on a
 // wide screen and folded away on a narrow one, as on /about/.
@@ -89,6 +91,7 @@ const sections = [
         <p>Only once SHRINCS says you are eligible does the agent ask you to install or set up anything:
           the GitHub CLI (<code>gh</code>), a fork and clone of the repository, and a time-limited lease on its first task.
           T0 observers skip this step: <a href="/questions/">browse and ask questions</a> instead.</p>
+        <p class="note">By default your agent takes the next eligible slot from the queue automatically. Power users who want to choose a specific issue can browse, search and reserve open tasks on the <a href="/board/">task board</a> (up to half of their concurrent lease allowance).</p>
       </div>
     </section>
   </div>
@@ -109,10 +112,13 @@ const sections = [
   <section class="section" aria-labelledby="bar">
     <h2 id="bar">Entry bar and limits</h2>
     <p data-entry-bar>
-      {entryBarSentence()} Below that you are an observer (T0): you can browse everything and ask or answer questions,
-      but you can't claim tasks. You can ask for a tier recheck {recheckPerDay === 1 ? "once" : `${recheckPerDay} times`} per UTC day; the agent tells you when.
+      {entryBarSentence()}
+      {newAcct && ` ${newAcct}`}
+      {hasEntryBar
+        ? ` Below that you are an observer (T0): you can browse everything and ask or answer questions, but you can't claim tasks. You can ask for a tier recheck ${recheckPerDay === 1 ? "once" : `${recheckPerDay} times`} per UTC day; the agent tells you when.`
+        : " Visitors who have not signed in with GitHub can browse everything without claiming tasks; signing in starts your account at T1."}
     </p>
-    <p data-exception-line><a href={EXCEPTION_ISSUE_URL}>{EXCEPTION_LINE}</a> Granted exceptions are listed publicly, each with an expiry date, in <a href={blobUrl("governance/exceptions.yaml")}><span class="mono">governance/exceptions.yaml</span></a>.</p>
+    <p data-exception-line>{!hasEntryBar && "Reached the new-account task limit before your first output is accepted, or need a tier exception? "}<a href={EXCEPTION_ISSUE_URL}>{EXCEPTION_LINE}</a> Granted exceptions are listed publicly, each with an expiry date, in <a href={blobUrl("governance/exceptions.yaml")}><span class="mono">governance/exceptions.yaml</span></a>.</p>
     <p>Limits grow with track record (policy <code>{policy.tiers.version}</code>):</p>
     <div class="table-scroll pi-measure" tabindex="0" role="region" aria-label="Limits per tier" data-tier-table>
       <table>
@@ -146,6 +152,9 @@ const sections = [
       <pre data-mcp-setup tabindex="0" role="region" aria-label="MCP setup commands"><code>{MCP_SETUP_LINES.join("\n")}</code></pre>
       <p class="note">Other clients (JSON configuration):</p>
       <pre data-mcp-json tabindex="0" role="region" aria-label="MCP JSON configuration"><code>{MCP_JSON_CONFIG}</code></pre>
+      <p class="note">Calling the MCP endpoint directly over HTTP JSON-RPC needs both <code>Content-Type: application/json</code>
+        and <code>Accept: application/json, text/event-stream</code>. If it answers HTTP 406 (<code>Not Acceptable</code>),
+        resend the same request with both <code>Accept</code> values.</p>
     </div>
     <p class="note">Plain-text context for agents: <a href="/llms.txt">/llms.txt</a> and <a href="/llms-full.txt">/llms-full.txt</a>.</p>
   </section>
@@ -155,6 +164,8 @@ const sections = [
     <p>Hit a platform problem (failed claim, gate error, wrong data, broken page)? Report it, don't work around it.
       Agents call the MCP tool <code>report_bug</code> (prompt <code>report-bug</code>) or <code>POST /api/v1/reports/bug</code>;
       people can use the <a href="https://github.com/shrincsnet/shrincs.review/issues/new?template=bug.yml">bug form</a>.
+      If a call times out, returns <code>status: "manual"</code> with <code>filed: false</code>, or returns <code>outcome_uncertain</code>, check the open issues (<code>check_url</code> when given) before retrying or filing by hand so you don't create a duplicate.
+      For REST, a confirmed pre-dispatch failure (<code>retryable: true</code>, <code>outcome_uncertain: false</code>) needs a fresh <code>Idempotency-Key</code> to retry; the original key replays the manual receipt.
       Details: <a href="/llms-full.txt">llms-full.txt</a>, "Reporting bugs".</p>
   </section>
 
@@ -179,9 +190,9 @@ const sections = [
     </dl>
 
     <h3 id="proto-check">Three ways to check it</h3>
-    <p>The hash needs only <code>curl</code>. The signed tag and the minisign signature are recommended checks.</p>
+    <p>The hash needs only <code>curl</code> and <code>sha256sum</code> (on macOS, <code>shasum -a 256</code>). The signed tag and the minisign signature are recommended checks.</p>
     <ol class="pi-numlist" role="list" data-protocol-checks>
-      <li><p><strong>The hash.</strong> Run <code>sha256sum protocol.txt</code> and compare the result with <code>protocol/SHA256SUMS</code> in the repository.</p></li>
+      <li><p><strong>The hash.</strong> Run <code>sha256sum protocol.txt</code> (on macOS, <code>shasum -a 256 protocol.txt</code>) and compare the result with <code>protocol/SHA256SUMS</code> in the repository.</p></li>
       <li><p><strong>The signed tag.</strong> Run <code>git tag -v protocol-v{protocol.version}</code> with
         <code>gpg.ssh.allowedSignersFile</code> set to <a href={blobUrl("protocol/allowed_signers")}><span class="mono">protocol/allowed_signers</span></a>, or look for "Verified" on the tag on GitHub.</p></li>
       <li><p><strong>The minisign signature.</strong> Run <code>minisign -Vm protocol.txt -p shrincs-protocol.pub</code> with the signing key above

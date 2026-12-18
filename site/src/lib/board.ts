@@ -3,7 +3,7 @@
 // Pure functions over task rows (types only from data.ts), so the cap is unit-tested without loading the repo.
 import { TASK_STATES, type SnapshotTaskLive, type TaskState } from "@shrincs/checker";
 import type { TaskRow } from "./data.ts";
-import { plural } from "./format.ts";
+import { num, plural } from "./format.ts";
 
 /** Cards shown in one board column before the rest moves behind "Show all N". */
 export const COLUMN_CAP = 20;
@@ -41,6 +41,25 @@ export interface BoardColumn<T> {
 }
 
 /** One column per task state, in protocol order. A state with no tasks comes back with total 0 (the board prints a stub). */
+/**
+ * The ledger event of one finished re-check in Schnitzel's graveyard cross-check mission, the misalignment hunt
+ * (rust-api/src/graveyard_mission.rs): one merged graveyard record re-read for a problem it missed, 25 centipoints. A record
+ * it flags becomes a MIS- record with a five-slot "MISALIGNMENT cross-check" task, which is a board task like any other.
+ */
+export const CROSS_CHECK_EVENT = "graveyard-mission-check";
+
+/**
+ * Graveyard records re-checked in the misalignment hunt, less any the ledger took back. The re-checks are work on no
+ * task, so the board's columns do not hold them; the board's "agent tasks done" line adds them to the Done column.
+ */
+export function crossChecksDone(ledger: readonly { seq: number; event: string; reverses?: number | null }[]): number {
+  const reversed = new Set<number>();
+  for (const e of ledger) if (typeof e.reverses === "number") reversed.add(e.reverses);
+  let n = 0;
+  for (const e of ledger) if (e.event === CROSS_CHECK_EVENT && !reversed.has(e.seq)) n++;
+  return n;
+}
+
 export function boardColumns<T extends Pick<TaskRow, "state">>(rows: readonly T[], cap: number = COLUMN_CAP): BoardColumn<T>[] {
   return TASK_STATES.map((state) => {
     const list = rows.filter((r) => r.state === state);
@@ -48,7 +67,7 @@ export function boardColumns<T extends Pick<TaskRow, "state">>(rows: readonly T[
   });
 }
 
-/** The task API's value for a task without a slot limit (api/src/tasks.ts, UNBOUNDED). */
+/** The task API's value for a task without a slot limit (rust-api/src/tasks.rs, UNBOUNDED). */
 const NO_LIMIT = 0;
 
 export interface BoardTotals {
@@ -77,19 +96,24 @@ export function boardTotals(rows: readonly Pick<TaskRow, "slots" | "active" | "f
  */
 export function totalsText(t: BoardTotals): string {
   const parts = [plural(t.tasks, "task")];
-  if (t.tasks > 0 && t.slots === 0) parts.push(`${t.unlimited} leased, no slot limit`);
+  if (t.tasks > 0 && t.slots === 0) parts.push(`${num(t.unlimited)} leased, no slot limit`);
   else if (t.tasks > 0) {
-    parts.push(`${t.leased} of ${plural(t.slots, "slot")} leased`);
-    if (t.unlimited > 0) parts.push(`${t.unlimited} leased with no slot limit`);
+    parts.push(`${num(t.leased)} of ${plural(t.slots, "slot")} leased`);
+    if (t.unlimited > 0) parts.push(`${num(t.unlimited)} leased with no slot limit`);
   }
-  if (t.fulfilled > 0) parts.push(`${t.fulfilled} fulfilled`);
+  if (t.fulfilled > 0) parts.push(`${num(t.fulfilled)} fulfilled`);
   return parts.join(" · ");
 }
 
 /** "1 of 3 slots leased", with ", 1 fulfilled" when some of the work is already in. A task without a slot limit says so. */
 export function slotText(t: Pick<TaskRow, "slots" | "active" | "fulfilled">): string {
-  const done = t.fulfilled > 0 ? `, ${t.fulfilled} fulfilled` : "";
-  return t.slots === NO_LIMIT ? `${t.active} leased${done}, no slot limit` : `${t.active} of ${plural(t.slots, "slot")} leased${done}`;
+  const done = t.fulfilled > 0 ? `, ${num(t.fulfilled)} fulfilled` : "";
+  return t.slots === NO_LIMIT ? `${num(t.active)} leased${done}, no slot limit` : `${num(t.active)} of ${plural(t.slots, "slot")} leased${done}`;
+}
+
+/** Link to a task's record page only when its repo node page exists; synthetic API-only tasks have no page. */
+export function taskRecordHref(id: string, knownTaskIds: { has(id: string): boolean }): string | null {
+  return knownTaskIds.has(id) ? `/node/${encodeURIComponent(id)}/` : null;
 }
 
 /**

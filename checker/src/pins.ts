@@ -3,20 +3,65 @@ import type { RepoIndex } from "./graph.ts";
 import { PIN_ID } from "./ids.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import type { PinFrontMatter, PinRef, RepoContent } from "./model.ts";
+import supplementary from "./pin-citations.json" with { type: "json" };
+
+interface SupplementaryCitation {
+  key: string;
+  repo: string;
+  commit: string;
+  path: string;
+  blob: string;
+}
+
+const SUPPLEMENTARY_CITATIONS: readonly SupplementaryCitation[] = supplementary;
+
+/**
+ * Verified blobs omitted from a pin's own maps (issues #40686, #54672, #54673, #39365), matched by exact pin
+ * identity and path. May fill an omitted path or replace only a directory-level `unverified` entry; never replaces
+ * an explicit listed path or changes whether a pin is treated as a whole-tree reference.
+ */
+function supplementaryBlob(pin: PinFrontMatter, path: string): string | undefined {
+  return SUPPLEMENTARY_CITATIONS.find(
+    (entry) => entry.key === pin.key && entry.repo === pin.repo && entry.commit === pin.commit && entry.path === path,
+  )?.blob;
+}
 
 export interface IndexedPin {
   data: PinFrontMatter;
   paths: Record<string, string>;
+  /** Verified path blobs from another baseline's pin of the exact same `(key, repo, commit)` (issue #28806). */
+  sameCommitPaths: Record<string, string>;
   hasPaths: boolean;
   dirKeys: string[];
 }
 
 export function buildPinMap(pinList: readonly PinFrontMatter[]): Map<string, IndexedPin> {
   const pins = new Map<string, IndexedPin>();
+  const byRepoCommit = new Map<string, Record<string, string>>();
+  for (const data of pinList) {
+    if (typeof data.key !== "string" || typeof data.repo !== "string" || typeof data.commit !== "string") continue;
+    const paths = data.paths && typeof data.paths === "object" ? data.paths : {};
+    const ck = `${data.key}\0${data.repo}\0${data.commit}`;
+    const merged = byRepoCommit.get(ck) ?? Object.create(null) as Record<string, string>;
+    for (const [p, blob] of Object.entries(paths)) {
+      if (typeof blob === "string" && (merged[p] === undefined || merged[p] === "unverified")) merged[p] = blob;
+    }
+    byRepoCommit.set(ck, merged);
+  }
   for (const data of pinList) {
     const paths = data.paths && typeof data.paths === "object" ? data.paths : {};
     const keys = Object.keys(paths);
-    pins.set(data.id, { data, paths, hasPaths: keys.length > 0, dirKeys: keys.filter((k) => k.endsWith("/")) });
+    const ck = typeof data.key === "string" && typeof data.repo === "string" && typeof data.commit === "string"
+      ? `${data.key}\0${data.repo}\0${data.commit}`
+      : "";
+    const sameCommitPaths = (ck ? byRepoCommit.get(ck) : undefined) ?? {};
+    pins.set(data.id, {
+      data,
+      paths,
+      sameCommitPaths,
+      hasPaths: keys.length > 0 || Object.keys(sameCommitPaths).length > 0,
+      dirKeys: keys.filter((k) => k.endsWith("/")),
+    });
   }
   return pins;
 }
@@ -35,26 +80,41 @@ export function checkNodePinCitations(path: string, baseline: string | undefined
       issues.push(err(path, "pin.unknown", `${where}: no such pin file in baseline/`));
       continue;
     }
-    const { data: pin, paths, hasPaths, dirKeys } = entry;
-    if (m && baseline && m[1] !== baseline) {
+    const { data: pin, paths, sameCommitPaths, hasPaths, dirKeys } = entry;
+    if (m && m[1] !== "EXT" && baseline && m[1] !== baseline) {
       issues.push(err(path, "pin.baseline-mismatch", `${where}: pin belongs to ${m[1]}, but the node's baseline is ${baseline} (02 §7.4)`));
     }
-    if (typeof ref.path === "string" && hasPaths) {
-      let recorded = Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
+    if (typeof ref.path === "string") {
+      let recorded = hasPaths && Object.hasOwn(paths, ref.path) ? paths[ref.path] : undefined;
+      let directoryUnverified = false;
       // Directory entries (`dir/`, value `unverified`) cover every path below them.
-      if (recorded === undefined && dirKeys.length > 0) {
+      if (hasPaths && recorded === undefined && dirKeys.length > 0) {
         const dir = dirKeys.find((k) => ref.path.startsWith(k));
-        if (dir !== undefined && Object.hasOwn(paths, dir)) recorded = paths[dir];
+        if (dir !== undefined && Object.hasOwn(paths, dir)) {
+          recorded = paths[dir];
+          directoryUnverified = true;
+        }
+      }
+      if (hasPaths && recorded === undefined && Object.hasOwn(sameCommitPaths, ref.path)) {
+        recorded = sameCommitPaths[ref.path];
       }
       if (recorded === undefined) {
-        issues.push(err(path, "pin.path-unknown", `${where}: path ${ref.path} is not listed in ${ref.pin}`));
+        recorded = supplementaryBlob(pin, ref.path);
+      } else if (directoryUnverified && recorded === "unverified") {
+        const verified = supplementaryBlob(pin, ref.path);
+        if (verified !== undefined) recorded = verified;
+      }
+      if (recorded === undefined) {
+        if (hasPaths) {
+          issues.push(err(path, "pin.path-unknown", `${where}: path ${ref.path} is not listed in ${ref.pin}`));
+        } else if (ref.blob !== undefined) {
+          issues.push(err(path, "pin.path-unknown", `${where}: ${ref.pin} lists no paths, so blob ${ref.blob} cannot be verified`));
+        }
       } else if (recorded === "unverified") {
         if (ref.blob !== undefined) issues.push(flag(path, "pin.blob-unverified", `${where}: ${ref.pin} records no verified blob for ${ref.path}, so blob ${ref.blob} cannot be checked`));
       } else if (ref.blob !== undefined && ref.blob !== recorded) {
         issues.push(err(path, "pin.blob-mismatch", `${where}: blob ${ref.blob} does not match ${recorded} recorded in ${ref.pin} (02 §7.4)`));
       }
-    } else if (ref.blob !== undefined && typeof ref.path === "string") {
-      issues.push(err(path, "pin.path-unknown", `${where}: ${ref.pin} lists no paths, so blob ${ref.blob} cannot be verified`));
     }
     if (typeof ref.permalink === "string" && /^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:blob|tree)\//.test(ref.permalink)) {
       if (typeof pin.commit === "string" && !ref.permalink.includes(`/${pin.commit}/`)) {

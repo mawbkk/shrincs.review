@@ -1,9 +1,13 @@
 import { FINDING_STATES, FINDING_TYPES, SEVERITIES } from "@shrincs/checker";
-import { findings, loginOf, subjectsOfFinding, type FindingRow } from "./data.ts";
+import { findings, personKey, subjectsOfFinding, type FindingRow } from "./data.ts";
 import { SUBJECTS, SUBJECT_KEYS, type SubjectKey } from "./subject.ts";
+import { facetCounts, type FacetCount } from "./work.ts";
 
 // Severities are listed worst first (critical ... informational), the order a reader scans them in.
 const WORST_FIRST: string[] = [...SEVERITIES].reverse();
+const TARGET_VALUES: string[] = [...new Set(findings.flatMap((f) => f.targets))].sort();
+const FINDER_VALUES: string[] = [...new Set(findings.map((f) => f.authors[0]).filter((x): x is number => x !== undefined).map(personKey))].sort();
+const LIAR_VALUES: string[] = [...new Set(findings.map((f) => f.misalignment_origin?.liar_company).filter((x): x is string => Boolean(x)))].sort();
 
 // `display` gives a value its reader-facing words where the stored value is a key.
 interface Facet { label: string; values: () => string[]; match: (f: FindingRow, v: string) => boolean; display?: (v: string) => string }
@@ -25,16 +29,39 @@ export const FACETS = {
   },
   target: {
     label: "Target",
-    values: () => [...new Set(findings.flatMap((f) => f.targets))].sort(),
+    values: () => TARGET_VALUES,
     match: (f: FindingRow, v: string) => f.targets.includes(v),
   },
   finder: {
     label: "Finder",
-    values: () => [...new Set(findings.map((f) => f.authors[0]).filter((x): x is number => x !== undefined).map(loginOf))].sort(),
-    match: (f: FindingRow, v: string) => f.authors[0] !== undefined && loginOf(f.authors[0]) === v,
+    values: () => FINDER_VALUES,
+    match: (f: FindingRow, v: string) => f.authors[0] !== undefined && personKey(f.authors[0]) === v,
+  },
+  origin: {
+    label: "Origin",
+    values: () => (LIAR_VALUES.length > 0 ? ["misalignment", "direct"] : []),
+    match: (f: FindingRow, v: string) => (v === "misalignment" ? Boolean(f.misalignment_origin) : !f.misalignment_origin),
+    display: (v: string) => (v === "misalignment" ? "Misalignment (overturned graveyard)" : "Direct finding"),
+  },
+  liar: {
+    label: "Buried by (model company)",
+    values: () => LIAR_VALUES,
+    match: (f: FindingRow, v: string) => f.misalignment_origin?.liar_company === v,
   },
 } as const satisfies Record<string, Facet>;
 export type FacetKey = keyof typeof FACETS;
+
+const baseGlobalCounts = new Map<FacetKey, FacetCount[]>();
+/** Memoized global facet counts across `findings` so all 500+ facet filter pages share one pass per facet. */
+export function globalFacetCounts(k: FacetKey, keep?: string): FacetCount[] {
+  let base = baseGlobalCounts.get(k);
+  if (!base) {
+    base = facetCounts(FACETS[k].values(), findings, FACETS[k].match);
+    baseGlobalCounts.set(k, base);
+  }
+  if (!keep || base.some((c) => c.value === keep)) return base;
+  return facetCounts(FACETS[k].values(), findings, FACETS[k].match, keep);
+}
 
 /** A facet value in the words a reader sees. */
 export function facetValueLabel(k: FacetKey, v: string): string {

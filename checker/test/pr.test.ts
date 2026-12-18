@@ -43,11 +43,13 @@ describe("branches and trailers (REQ-541, §7.2)", () => {
     expect(parseTrailers(msg())?.get("task")).toEqual(["TASK-000001"]);
     expect(parseTrailers("subject\n\nAgent: x/y\nnot a trailer")).toBeUndefined();
   });
-  it("requires one commit with Agent, Task and Signed-off-by", () => {
+  it("allows 1..5 trailer-signed commits and rejects >5 or missing trailers", () => {
     const b = parseBranch("t/TASK-000001/12/FND-000003");
     expect(checkCommits([{ message: msg() }], b)).toEqual([]);
-    expect(rules(checkCommits([{ message: msg() }, { message: msg() }], b))).toEqual(["pr.commit-count"]);
+    expect(checkCommits([{ message: msg() }, { message: msg() }], b)).toEqual([]);
+    expect(rules(checkCommits(Array.from({ length: 6 }, () => ({ message: msg() })), b))).toEqual(["pr.commit-count"]);
     expect(rules(checkCommits([{ message: "subject only" }], b))).toEqual(["pr.trailers"]);
+    expect(rules(checkCommits([{ message: msg() }, { message: "fixup without trailers" }], b))).toEqual(["pr.trailers"]);
     expect(rules(checkCommits([{ message: msg("TASK-000002") }], b))).toEqual(["pr.trailer-task"]);
     expect(rules(checkCommits([{ message: "s\n\nAgent: noslash\nTask: none\nSigned-off-by: x" }]))).toEqual(["pr.trailer-agent", "pr.trailer-dco"]);
   });
@@ -259,5 +261,131 @@ describe("org-only tick (protocol F4, ADR 0018)", () => {
     const tpl = readFileSync(new URL("../../.github/pull_request_template.md", import.meta.url), "utf8");
     expect(ORG_ONLY_TICK.test(tpl.replace("- [ ] No writes", "- [x] No writes"))).toBe(true);
     expect(ORG_ONLY_TICK.test(tpl)).toBe(false);
+  });
+});
+
+describe("graveyard.task-required for generated tasks TASK-900000+ (issue #36245)", () => {
+  const tick = "- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n";
+  const grvFile = { path: "graveyard/GRV-000100.md", status: "added" as const, bytes: 300 };
+  const baseGen = {
+    branch: "t/TASK-900123/42",
+    title: "TASK-900123 lead-research: null result on generated task",
+    body: tick,
+    commits: [{ message: msg("TASK-900123") }],
+    files: [grvFile],
+    taskKind: "lead-research" as const,
+  };
+
+  it("rejects a graveyard record on TASK-900000+ when front-matter task: is missing or mismatched", () => {
+    const missing = checkPr({
+      ...baseGen,
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\n---\nbody\n" },
+    }, policy);
+    expect(rules(missing.issues)).toContain("graveyard.task-required");
+
+    const mismatched = checkPr({
+      ...baseGen,
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\ntask: TASK-900999\n---\nbody\n" },
+    }, policy);
+    expect(rules(mismatched.issues)).toContain("graveyard.task-required");
+  });
+
+  it("passes when front-matter task: matches the generated task ID", () => {
+    const ok = checkPr({
+      ...baseGen,
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\ntask: TASK-900123\n---\nbody\n" },
+    }, policy);
+    expect(ok.issues).toEqual([]);
+  });
+
+  it("does not require task: on non-generated tasks (< TASK-900000) or removed files", () => {
+    const normal = checkPr({
+      ...baseGen,
+      branch: "t/TASK-000123/42",
+      title: "TASK-000123 lead-research: null result",
+      commits: [{ message: msg("TASK-000123") }],
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\n---\nbody\n" },
+    }, policy);
+    expect(rules(normal.issues)).not.toContain("graveyard.task-required");
+
+    const removed = checkPr({
+      ...baseGen,
+      files: [{ path: "graveyard/GRV-000100.md", status: "removed", bytes: 0 }],
+      contents: { "graveyard/GRV-000100.md": "---\nid: GRV-000100\ntype: graveyard\nsubject: SPC-x\n---\nbody\n" },
+    }, policy);
+    expect(rules(removed.issues)).not.toContain("graveyard.task-required");
+  });
+});
+
+describe("witness.json PR checks", () => {
+  const baseFindingPr = {
+    branch: "t/TASK-000001/1/FND-000123",
+    title: "FND-000123 impl-bug: test witness",
+    body: "- [x] No writes outside the `shrincsnet` organisation",
+    commits: [{ message: msg("TASK-000001") }],
+    taskKind: "area-review" as const,
+    validPins: new Set(["PIN-R4-libshrincs"]),
+  };
+
+  it("accepts non-executable 100644 witness.json with matching entry and known pin", () => {
+    const r = checkPr({
+      ...baseFindingPr,
+      files: [
+        { path: "findings/FND-000123/finding.md", status: "added", bytes: 500 },
+        { path: "findings/FND-000123/evidence/repro.py", status: "added", bytes: 200 },
+        { path: "findings/FND-000123/evidence/witness.json", status: "added", bytes: 200 },
+      ],
+      contents: {
+        "findings/FND-000123/evidence/witness.json": JSON.stringify({
+          schema: "shrincs-witness/1",
+          kind: "python",
+          entry: "repro.py",
+          pins: ["PIN-R4-libshrincs"],
+          expected_exit: 0,
+          timeout_sec: 120,
+        }),
+      },
+    }, policy);
+    expect(r.issues).toEqual([]);
+  });
+
+  it("rejects executable witness files, traversal entries, unknown pins, and timeout > 600", () => {
+    const r = checkPr({
+      ...baseFindingPr,
+      files: [
+        { path: "findings/FND-000123/finding.md", status: "added", bytes: 500 },
+        { path: "findings/FND-000123/evidence/witness.json", status: "added", bytes: 200, executable: true },
+      ],
+      contents: {
+        "findings/FND-000123/evidence/witness.json": JSON.stringify({
+          schema: "shrincs-witness/1",
+          kind: "python",
+          entry: "../escape.py",
+          pins: ["PIN-R4-missing"],
+          expected_exit: 0,
+          timeout_sec: 900,
+        }),
+      },
+    }, policy);
+    const rs = rules(r.issues);
+    expect(rs).toContain("paths.executable");
+    expect(rs).toContain("witness.entry-path");
+    expect(rs).toContain("witness.pin-unknown");
+    expect(rs).toContain("witness.timeout");
+  });
+
+  it("treats proofs/lean/lean-toolchain, proofs/lean/lakefile.toml, and crosstest/harness/run_tvs.py as platform paths", () => {
+    expect(isPlatformPath("proofs/lean/lean-toolchain", policy)).toBe(true);
+    expect(isPlatformPath("proofs/lean/lakefile.toml", policy)).toBe(true);
+    expect(isPlatformPath("crosstest/harness/run_tvs.py", policy)).toBe(true);
+  });
+
+  it("treats bin/** and proof build-file variants (_RocqProject, makefile, GNUmakefile) as platform paths (SEC-16)", () => {
+    expect(isPlatformPath("bin/api", policy)).toBe(true);
+    expect(isPlatformPath("bin/nested/helper.sh", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/_RocqProject", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/makefile", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/GNUmakefile", policy)).toBe(true);
+    expect(isPlatformPath("proofs/rocq/Proof.v", policy)).toBe(false);
   });
 });

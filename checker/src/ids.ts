@@ -7,11 +7,29 @@ export const SEQ_ID = /^(TASK|LSE|FND|REV|DEC|LEAD|GRV|PRF|TVS|ADP|QST)-\d{6,}$/
 export const SLUG_ID = /^[A-Z]+-[a-z0-9-]+$/;
 /** Pin keys follow docs/02 §2.1–2.2 and may contain uppercase (`famB-spec`); the slug regex does not apply (lead decision). */
 export const PIN_KEY_SRC = "[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*";
-export const PIN_ID = new RegExp(`^PIN-(R\\d+)-(${PIN_KEY_SRC})$`);
-/** Explainer modules are `EXP-<nn>-<slug>` (01 §3). */
-export const EXP_ID = /^EXP-\d{2}-[a-z0-9-]+$/;
+export const PIN_ID = new RegExp(`^PIN-(R\\d+|EXT)-(${PIN_KEY_SRC})$`);
+/** Baseline pin filenames (`PIN-R<n>-<key>.md` or additive external pins `PIN-EXT-<key>.md`). */
+export const PIN_FILE = /^PIN-(?:R\d+|EXT)-.+\.md$/;
+/** Extract the key suffix of any pin ID (`PIN-R4-net-wallet` -> `net-wallet`, `PIN-EXT-foo` -> `foo`). */
+export function pinKeyOf(pinId: string): string {
+  return pinId.replace(/^PIN-(?:R\d+|EXT)-/, "");
+}
+/** True when a pin ID belongs to the additive external-target lane (`baseline/external/PIN-EXT-*.md`). */
+export function isExternalPinId(pinId: string): boolean {
+  return /^PIN-EXT-/.test(pinId);
+}
+/** Parameterized campaign slugs (`campaigns/<slug>/campaign.yaml`). */
+export const CAMPAIGN_SLUG = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+/** Explainer modules are `EXP-<nn or nnn>-<slug>` (01 §3); two digits are historical, reservations use three. */
+export const EXP_ID = /^EXP-\d{2,3}-[a-z0-9-]+$/;
 /** Coverage notes are `COV-<lease>`; the lease may be written with or without its `LSE-` prefix (ADR-1001). */
 export const COV_ID = /^COV-(?:LSE-)?\d{6,}$/;
+/** Knowledge-web Map digest cards (`DIG-000001` or `DIG-core-protocol-0001`). */
+export const DIG_ID = /^DIG-(?:\d{6,}|[a-z0-9][a-z0-9-]*)$/;
+/** Knowledge-web Reduce topic syntheses (`TOP-<stratum>-<slug>`). */
+export const TOP_ID = /^TOP-[a-z0-9][a-z0-9-]*$/;
+/** Implementer symposium synthesis dossiers (`DOS-IMN-000001` or `DOS-000001`). */
+export const DOS_ID = /^DOS-(?:IMN-\d{6,}|\d{6,})$/;
 export const PERSON_ID = /^u\d+$/;
 export const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
@@ -41,6 +59,12 @@ export function isValidId(id: string, type?: NodeType): boolean {
       return EXP_ID.test(id);
     case "coverage":
       return COV_ID.test(id);
+    case "web-digest":
+      return DIG_ID.test(id);
+    case "web-topic":
+      return TOP_ID.test(id);
+    case "implementer-dossier":
+      return DOS_ID.test(id);
     case "spec-section":
     case "code-location":
     case "concept":

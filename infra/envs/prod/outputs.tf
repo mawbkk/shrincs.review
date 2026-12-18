@@ -126,3 +126,41 @@ output "auto_reviewer_function_name" {
   description = "ADR 0035: AUTO_REVIEW_FUNCTION_NAME for /etc/shrincs/api.env (null when enable_auto_reviewer = false)."
   value       = one(module.auto_reviewer[*].function_name)
 }
+
+# Merge train (ADR 5098). Outputs only.
+output "merge_train_instance_id" {
+  value = one(module.merge_train[*].instance_id)
+}
+
+output "merge_train_state_table_name" {
+  value = one(module.merge_train[*].state_table_name)
+}
+
+output "merge_train_mode" {
+  value = var.enable_merge_train ? var.merge_train_mode : null
+}
+
+output "mirror_bridge_kms_key_id" {
+  value = one(module.mirror_bridge[*].kms_key_id)
+}
+
+output "mirror_bridge_webhook_secret_arn" {
+  value = one(module.mirror_bridge[*].webhook_secret_arn)
+}
+
+output "mirror_bridge_webhook_function_name" {
+  description = "Use `aws lambda get-function-url-config --function-name <name> --query FunctionUrl --output text` to retrieve the webhook URL."
+  value       = one(module.mirror_bridge[*].webhook_function_name)
+}
+
+output "mirror_bridge_broker_function_name" {
+  value = one(module.mirror_bridge[*].broker_function_name)
+}
+
+output "mirror_bridge_broker_translator_function_name" {
+  value = one(module.mirror_bridge[*].broker_translator_function_name)
+}
+
+output "mirror_bridge_broker_sync_function_name" {
+  value = one(module.mirror_bridge[*].broker_sync_function_name)
+}

@@ -27,6 +27,7 @@ async function setup(j: JobRecord = job(), obj?: Uint8Array) {
   const jobs = new FakeJobsTable();
   await jobs.putItem(j);
   await jobs.putItem({ kind: "instance", job_id: instanceKey(IID), target: j.job_id, expires_at: 0 });
+  const clock = new Clock();
   const calls = { created: [] as CreateCheckRunParams[], updated: [] as [number, UpdateCheckRunParams][], put: [] as { Key: string; Body: string; ContentType: string }[] };
   let next = 500;
   const deps: CollectorDeps = {
@@ -43,10 +44,10 @@ async function setup(j: JobRecord = job(), obj?: Uint8Array) {
       },
       updateCheckRun: async (id, p) => void calls.updated.push([id, p]),
     },
-    now: new Clock().now,
+    now: clock.now,
     log: () => {},
   };
-  return { deps, jobs, calls, c: new Collector(deps), j };
+  return { deps, jobs, calls, clock, c: new Collector(deps), j };
 }
 
 const s3Event = (key = KEY, size = 100, bucket = "results-b") => ({ Records: [{ s3: { bucket: { name: bucket }, object: { key, size } } }] });
@@ -158,16 +159,56 @@ describe("result-collector", () => {
     expect(calls.created).toHaveLength(1);
   });
 
-  it("retains the claim and settled row if check publication fails", async () => {
-    const { c, deps, jobs, j, calls } = await setup();
+  it("retains the claim and settled row if check publication fails, and completes the check on redelivery", async () => {
+    const { c, deps, jobs, j, calls, clock } = await setup();
     const error = new Error("check unavailable");
+    const create = deps.checks.createCheckRun;
     deps.checks.createCheckRun = async () => {
       expect(jobs.job(j.job_id)).toMatchObject({ state: "DONE", conclusion: "success" });
       throw error;
     };
     await expect(c.handle(s3Event())).rejects.toBe(error);
-    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(jobs.job(j.job_id).check_completed_at).toBeUndefined();
+    deps.checks.createCheckRun = create;
+    clock.advance(121_000); // past the collector timeout: the first collector cannot still be running
+    // The redelivery does not collect again (no second read or log) but finishes the recorded conclusion.
+    expect(await c.handle(s3Event())).toEqual(["duplicate:check-completed"]);
     expect(calls.put).toHaveLength(1);
+    expect(calls.created).toEqual([expect.objectContaining({ status: "completed", conclusion: "success", completed_at: jobs.job(j.job_id).finished_at })]);
+    expect(jobs.job(j.job_id)).toMatchObject({ check_run_id: 501, check_completed_at: expect.any(String) });
+    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(calls.created).toHaveLength(1);
+  });
+
+  it("re-completes an existing check run when the PATCH failed after the conclusion was recorded", async () => {
+    const { c, deps, jobs, j, calls } = await setup(job({ check_run_id: 77 }));
+    const update = deps.checks.updateCheckRun;
+    deps.checks.updateCheckRun = async () => { throw new Error("github unavailable"); };
+    await expect(c.closeWithout(IID, "timed_out", "timeout")).rejects.toThrow("github unavailable");
+    expect(jobs.job(j.job_id)).toMatchObject({ state: "TIMED_OUT", conclusion: "timed_out", collected_at: expect.any(String) });
+    deps.checks.updateCheckRun = update;
+    expect(await c.closeWithout(IID, "timed_out", "timeout")).toBe("duplicate:check-completed");
+    expect(calls.updated).toEqual([[77, expect.objectContaining({ status: "completed", conclusion: "timed_out" })]]);
+    expect(await c.closeWithout(IID, "timed_out", "timeout")).toBe("duplicate");
+    expect(calls.updated).toHaveLength(1);
+  });
+
+  it("releases a reaper or dispatcher claim when the conclusion write fails", async () => {
+    const { c, jobs, j, calls } = await setup(job({ check_run_id: 77 }));
+    const update = jobs.updateItem.bind(jobs);
+    let fail = true;
+    jobs.updateItem = async (id, set, cond) => {
+      if (fail && "conclusion" in set) {
+        fail = false;
+        throw new Error("throttled");
+      }
+      return update(id, set, cond);
+    };
+    await expect(c.closeWithout(IID, "failure", "terminated-without-result")).rejects.toThrow("throttled");
+    expect(jobs.job(j.job_id)).toMatchObject({ state: "RUNNING" });
+    expect(jobs.job(j.job_id).collected_at).toBeUndefined();
+    expect(await c.closeWithout(IID, "failure", "terminated-without-result")).toBe(`failure:${j.job_id}`);
+    expect(calls.updated).toEqual([[77, expect.objectContaining({ conclusion: "failure" })]]);
   });
 
   it("marks an oversized or malformed result as failure without publishing a log", async () => {
@@ -293,6 +334,150 @@ describe("result-collector", () => {
     const o = checkOutput(job({ reason: "timeout", log_url: "https://artifacts.shrincs.review/logs/x.txt" }), "timed_out");
     expect(o.title).toBe("shrincs-job/harness-untrusted: timed_out");
     expect(o.summary).toContain("reason: timeout");
+  });
+
+  it("validates optional attestation fields in shrincs-result-1 manifest and emits execution.attested to internal API", async () => {
+    const hash = "a".repeat(64);
+    const exp = { instance_id: IID, job_type: "harness-untrusted" };
+    expect(parseManifest(manifest({ object_id: "FND-000123", content_hash: hash, toolchain_digest: "sha256:deadbeef" }), exp))
+      .toMatchObject({ object_id: "FND-000123", content_hash: hash, toolchain_digest: "sha256:deadbeef" });
+    expect(() => parseManifest(manifest({ content_hash: "not-hex" }), exp)).toThrow(ResultError);
+
+    const emitted: Array<{ event: Record<string, unknown>; deliveryKey: string }> = [];
+    const longLog = Buffer.from(`${"X".repeat(5000)}\n`);
+    const enrichedManifest = manifest({ object_id: "FND-000123", content_hash: hash, toolchain_digest: "sha256:abc123" });
+    const { c, deps, j } = await setup(
+      job({ check_run_id: 91, object_id: "FND-000123", content_hash: hash }),
+      archive([["manifest.json", enrichedManifest], ["log.txt", longLog]]),
+    );
+    deps.api = {
+      postEvent: async (event, deliveryKey) => {
+        emitted.push({ event: event as unknown as Record<string, unknown>, deliveryKey });
+      },
+    };
+    expect(await c.handle(s3Event())).toEqual([`collected:${j.job_id}`]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.deliveryKey).toBe(`exec-${j.job_id}`);
+    expect(emitted[0]!.event).toMatchObject({
+      type: "execution.attested",
+      delivery_key: `exec-${j.job_id}`,
+      object: "FND-000123",
+      content_hash: hash,
+      job_type: "harness-untrusted",
+      status: "passed",
+      exit_code: 0,
+      duration_s: 42,
+      toolchain_digest: "sha256:abc123",
+      check_url: "https://github.com/shrincsnet/shrincs.review/runs/91",
+    });
+    expect(Buffer.byteLength(String(emitted[0]!.event.log_excerpt), "utf8")).toBeLessThanOrEqual(4096);
+  });
+
+  it("emits a timeout execution.attested event on closeWithout(timed_out)", async () => {
+    const hash = "b".repeat(64);
+    const emitted: Array<{ event: Record<string, unknown>; deliveryKey: string }> = [];
+    const { c, deps, j } = await setup(job({ check_run_id: 92, object_id: "TVS-000001", content_hash: hash, job_type: "crosstest" }));
+    deps.api = {
+      postEvent: async (event, deliveryKey) => {
+        emitted.push({ event: event as unknown as Record<string, unknown>, deliveryKey });
+      },
+    };
+    expect(await c.closeWithout(IID, "timed_out", "timeout")).toBe(`timed_out:${j.job_id}`);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.event).toMatchObject({
+      type: "execution.attested",
+      object: "TVS-000001",
+      content_hash: hash,
+      job_type: "crosstest",
+      status: "timeout",
+      exit_code: -1,
+    });
+  });
+
+  it("retries failed attestation POST on the duplicate redelivery path without losing the attestation", async () => {
+    const hash = "c".repeat(64);
+    const enrichedManifest = manifest({ object_id: "TVS-000001", content_hash: hash, status: "skipped", exit_code: 6, job_type: "crosstest" });
+    const { c, deps, j, jobs, calls } = await setup(
+      job({ check_run_id: 93, object_id: "TVS-000001", content_hash: hash, job_type: "crosstest" }),
+      archive([["manifest.json", enrichedManifest], ["log.txt", Buffer.from("skipped dry-run\n")]]),
+    );
+    const emitted: Array<{ event: Record<string, unknown>; deliveryKey: string }> = [];
+    let failOnce = true;
+    deps.api = {
+      postEvent: async (event, deliveryKey) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient api outage");
+        }
+        emitted.push({ event: event as unknown as Record<string, unknown>, deliveryKey });
+      },
+    };
+    await expect(c.handle(s3Event())).rejects.toThrow("transient api outage");
+    expect(emitted).toHaveLength(0);
+    // Check run already completed with failure (never success for skipped); attestation_sent_at is still unset.
+    expect(calls.updated.at(-1)?.[1].conclusion).toBe("failure");
+    expect(jobs.job(j.job_id)?.attestation_sent_at).toBeUndefined();
+
+    // Redelivery hits the duplicate path and delivers the pending attestation.
+    expect(await c.handle(s3Event())).toEqual(["duplicate:attestation-sent"]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.event).toMatchObject({
+      type: "execution.attested",
+      object: "TVS-000001",
+      content_hash: hash,
+      status: "skipped",
+      exit_code: 6,
+      check_url: "https://github.com/shrincsnet/shrincs.review/runs/93",
+    });
+    expect(jobs.job(j.job_id)?.attestation_sent_at).toBeDefined();
+
+    // Third redelivery is a pure no-op.
+    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(emitted).toHaveLength(1);
+  });
+
+  it("SEC-07: never falls back to untrusted VM manifest object_id/content_hash or job.head_sha", async () => {
+    const forgedHash = "f".repeat(64);
+    const realHash = "a".repeat(64);
+
+    // 1. Job row missing object_id: VM manifest naming a victim record must NOT emit execution.attested.
+    const emittedMissingObj: unknown[] = [];
+    const noObj = await setup(
+      job({ check_run_id: 94, content_hash: realHash }),
+      archive([["manifest.json", manifest({ object_id: "FND-000001", content_hash: forgedHash })]]),
+    );
+    noObj.deps.api = { postEvent: async (ev) => void emittedMissingObj.push(ev) };
+    expect(await noObj.c.handle(s3Event())).toEqual([`collected:${noObj.j.job_id}`]);
+    expect(emittedMissingObj).toEqual([]);
+    expect(noObj.jobs.job(noObj.j.job_id)?.attestation).toBeUndefined();
+
+    // 2. Job row has object_id but missing content_hash: must NOT fall back to manifest.content_hash or job.head_sha.
+    const emittedMissingHash: unknown[] = [];
+    const noHash = await setup(
+      job({ check_run_id: 95, object_id: "PRF-000007", job_type: "lean-build" }),
+      archive([["manifest.json", manifest({ job_type: "lean-build", object_id: "PRF-000007", content_hash: forgedHash })]]),
+    );
+    noHash.deps.api = { postEvent: async (ev) => void emittedMissingHash.push(ev) };
+    expect(await noHash.c.handle(s3Event())).toEqual([`collected:${noHash.j.job_id}`]);
+    expect(emittedMissingHash).toEqual([]);
+
+    // 3. Timeout path without job.content_hash must NOT fall back to job.head_sha.
+    const emittedTimeout: unknown[] = [];
+    const noHashTimeout = await setup(job({ check_run_id: 96, object_id: "FND-000123" }));
+    noHashTimeout.deps.api = { postEvent: async (ev) => void emittedTimeout.push(ev) };
+    expect(await noHashTimeout.c.closeWithout(IID, "timed_out", "timeout")).toBe(`timed_out:${noHashTimeout.j.job_id}`);
+    expect(emittedTimeout).toEqual([]);
+
+    // 4. Job row has authoritative object_id + content_hash: conflicting VM manifest fields are completely ignored.
+    const emittedAuthoritative: Record<string, unknown>[] = [];
+    const auth = await setup(
+      job({ check_run_id: 97, object_id: "FND-000123", content_hash: realHash }),
+      archive([["manifest.json", manifest({ object_id: "FND-999999", content_hash: forgedHash })]]),
+    );
+    auth.deps.api = { postEvent: async (ev) => void emittedAuthoritative.push(ev as unknown as Record<string, unknown>) };
+    expect(await auth.c.handle(s3Event())).toEqual([`collected:${auth.j.job_id}`]);
+    expect(emittedAuthoritative).toHaveLength(1);
+    expect(emittedAuthoritative[0]).toMatchObject({ object: "FND-000123", content_hash: realHash });
   });
 });
 

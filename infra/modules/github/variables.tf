@@ -19,6 +19,12 @@ variable "orchestrator_app_id" {
   type        = number
 }
 
+variable "merge_train_bypass_app_ids" {
+  description = "Numeric GitHub App IDs (shrincs-review-queue and/or shrincs-review-train) that bypass Ruleset M for the live merge train (ADR 5098 / SEC-23). Empty: the Admin role is the only bypass."
+  type        = list(number)
+  default     = []
+}
+
 variable "required_check" {
   description = "The single universal required check (03 §2.3 D Ruleset M)."
   type        = string
@@ -53,10 +59,10 @@ variable "merge_queue" {
     check_response_timeout_minutes    = number
   })
   default = {
-    max_entries_to_build              = 15
+    max_entries_to_build              = 50
     max_entries_to_merge              = 50
     min_entries_to_merge_wait_minutes = 15
-    check_response_timeout_minutes    = 60
+    check_response_timeout_minutes    = 20
   }
 }
 

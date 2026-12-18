@@ -5,7 +5,7 @@
 //      Uses bounded async stat() with a 2 s racy-mtime/ctime guard; symlinks always bypass L1.
 //   L2 (shared across all worktrees): (content_sha, rel_path, kind, context_sha) -> (parse_error, issues_json, compact_json)
 //      Keyed by full 32-byte SHA-256 of file bytes + context_sha (schema version, runtime/yaml versions, all
-//      checker/src/*.ts, policy/content-lint.yaml, policy/quotes.yaml, and ordered baseline pin files).
+//      checker/src/*.ts, pin-citations.json, policy/content-lint.yaml, policy/quotes.yaml, and ordered baseline pin files).
 //
 // Cross-record checks (links, cycles, required links, follow-ups, governance, throughput, baseline/CURRENT,
 // --implementer-context, UTC-date activeException) ALWAYS run live over the full compacted set.
@@ -15,12 +15,14 @@
 // SHRINCS_VALIDATE_CACHE_DIR  override directory for cache.sqlite (default: <git-common-dir>/shrincs-validate)
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadCampaignsSync } from "./campaigns.ts";
 import { parseFrontMatter } from "./frontmatter.ts";
+import { PIN_FILE } from "./ids.ts";
 import { err, type Issue } from "./issues.ts";
-import { isAdapterRecord, loadGovernance } from "./loader.ts";
+import { isAdapterRecord, isContainedPath, loadGovernance, repoPath, resolveContainedSymlink, safeWalk } from "./loader.ts";
 import type {
   CommonFrontMatter,
   DecisionFrontMatter,
@@ -41,12 +43,10 @@ import { nodeKindOf, type RecordKind } from "./schema.ts";
 import { type PrecheckedRecord, streamChecksWhileLoading } from "./validate.ts";
 import { gitCommonDir } from "./validation-slot.ts";
 
-const CACHE_SCHEMA_VERSION = "v1";
-const PIN_FILE = /^PIN-R\d+-.+\.md$/;
-const IO_CONCURRENCY = 64;
-const UNCACHED_CHUNK = 128;
+const CACHE_SCHEMA_VERSION = "v4";
+const IO_CONCURRENCY = 128;
+const UNCACHED_CHUNK = 512;
 const RACY_NS = 2_000_000_000n; // 2 s racy-mtime/ctime safety margin
-const PRUNE_THRESHOLD = 100_000;
 const PRUNE_AGE_S = 14 * 86_400;
 
 type Env = Record<string, string | undefined>;
@@ -79,18 +79,78 @@ function walkItems(
   kindOf: RecordKind | ((rel: string) => RecordKind | undefined),
   strict = false,
   out: WalkItem[] = [],
+  root = dir,
   parentSymlink = false,
+  rootRealRef: { value?: string } = {},
+  visitedDirs?: Set<string>,
 ): WalkItem[] {
   if (!existsSync(dir)) return out;
+  const getRootReal = () => {
+    if (rootRealRef.value === undefined) {
+      try {
+        rootRealRef.value = realpathSync(root);
+      } catch {
+        rootRealRef.value = "";
+      }
+    }
+    return rootRealRef.value;
+  };
+  let effectiveParentSym = parentSymlink;
+  if (!parentSymlink) {
+    const rr = getRootReal();
+    const resolvedDir = resolveContainedSymlink(dir, rr);
+    if (!resolvedDir || !resolvedDir.isDir) return out;
+    try {
+      if (lstatSync(dir).isSymbolicLink() || resolvedDir.real !== resolve(dir)) effectiveParentSym = true;
+    } catch {
+      return out;
+    }
+  }
   const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   for (const ent of entries) {
     const abs = join(dir, ent.name);
     const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
-    const sym = parentSymlink || ent.isSymbolicLink();
-    const isDir = ent.isSymbolicLink() ? statSync(abs).isDirectory() : ent.isDirectory();
-    if (isDir) walkItems(rel, abs, pred, kindOf, strict, out, sym);
-    else if (pred(ent.name, rel)) {
-      out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: sym });
+    const sym = effectiveParentSym || ent.isSymbolicLink();
+    if (ent.isDirectory()) {
+      if (visitedDirs) {
+        try {
+          const st = statSync(abs);
+          const key = `${st.dev}:${st.ino}`;
+          if (visitedDirs.has(key)) continue;
+          visitedDirs.add(key);
+        } catch {
+          continue;
+        }
+      }
+      walkItems(rel, abs, pred, kindOf, strict, out, root, sym, rootRealRef, visitedDirs);
+    } else if (ent.isFile()) {
+      if (pred(ent.name, rel)) {
+        out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: sym });
+      }
+    } else if (ent.isSymbolicLink()) {
+      const rr = getRootReal();
+      if (!rr) continue;
+      const resolved = resolveContainedSymlink(abs, rr);
+      if (!resolved) continue;
+      if (resolved.isDir) {
+        let nextVisited = visitedDirs;
+        if (!nextVisited) {
+          nextVisited = new Set();
+          try {
+            const stRoot = statSync(rr);
+            nextVisited.add(`${stRoot.dev}:${stRoot.ino}`);
+            const stCur = statSync(dir);
+            nextVisited.add(`${stCur.dev}:${stCur.ino}`);
+          } catch {
+            // ignore
+          }
+        }
+        if (resolved.dirKey && nextVisited.has(resolved.dirKey)) continue;
+        if (resolved.dirKey) nextVisited.add(resolved.dirKey);
+        walkItems(rel, abs, pred, kindOf, strict, out, root, true, rootRealRef, nextVisited);
+      } else if (pred(ent.name, rel)) {
+        out.push({ abs, rel, kind: typeof kindOf === "function" ? kindOf(rel) : kindOf, strict, isSymlink: true });
+      }
     }
   }
   return out;
@@ -140,6 +200,9 @@ interface SerializedIssues {
   u?: Issue[];
   w?: Issue[];
   p?: Issue[];
+  h?: string;
+  b?: string;
+  m?: string[];
 }
 
 function serializePrechecked(pre: PrecheckedRecord | undefined): string | null {
@@ -152,6 +215,9 @@ function serializePrechecked(pre: PrecheckedRecord | undefined): string | null {
   if (pre.subagents.length) { obj.u = pre.subagents; any = true; }
   if (pre.plainWriting && pre.plainWriting.length) { obj.w = pre.plainWriting; any = true; }
   if (pre.pinCitations && pre.pinCitations.length) { obj.p = pre.pinCitations; any = true; }
+  if (pre.sha256 !== undefined) { obj.h = pre.sha256; any = true; }
+  if (pre.webBody !== undefined) { obj.b = pre.webBody; any = true; }
+  if (pre.mentionedPriorIds !== undefined) { obj.m = pre.mentionedPriorIds; any = true; }
   return any ? JSON.stringify(obj) : null;
 }
 
@@ -165,6 +231,9 @@ function deserializePrechecked(json: string | null): PrecheckedRecord {
     subagents: obj.u ?? EMPTY_ISSUES,
     plainWriting: obj.w ?? EMPTY_ISSUES,
     pinCitations: obj.p ?? EMPTY_ISSUES,
+    sha256: obj.h,
+    webBody: obj.b,
+    mentionedPriorIds: obj.m,
   };
 }
 
@@ -191,10 +260,10 @@ function computeContextSha(root: string, pinItems: WalkItem[], pinBuffers: (Buff
   const pkgPath = resolve(srcDir, "..", "package.json");
   if (existsSync(pkgPath)) h.update(readFileSync(pkgPath));
   h.update("\0");
-  const tsFiles = readdirSync(srcDir)
-    .filter((f) => f.endsWith(".ts"))
+  const checkerFiles = readdirSync(srcDir)
+    .filter((f) => f.endsWith(".ts") || f === "pin-citations.json")
     .sort();
-  for (const f of tsFiles) {
+  for (const f of checkerFiles) {
     h.update(f);
     h.update("\0");
     h.update(readFileSync(join(srcDir, f)));
@@ -240,10 +309,20 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
     const db = new mod.Database(join(dir, "cache.sqlite"), { create: true });
     db.exec(`
       PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
+      PRAGMA synchronous = OFF;
       PRAGMA busy_timeout = 5000;
       PRAGMA temp_store = MEMORY;
-      PRAGMA cache_size = -4000;
+      PRAGMA cache_size = -64000;
+    `);
+    const userVer = (db.query("PRAGMA user_version").get() as { user_version?: number } | null)?.user_version ?? 0;
+    if (userVer < 4) {
+      db.exec(`
+        DROP TABLE IF EXISTS l1_stat;
+        DROP TABLE IF EXISTS l2_record;
+        PRAGMA user_version = 4;
+      `);
+    }
+    db.exec(`
       CREATE TABLE IF NOT EXISTS l1_stat (
         worktree_id TEXT NOT NULL,
         rel_path TEXT NOT NULL,
@@ -257,15 +336,15 @@ async function openCacheDb(dir: string): Promise<SqliteDatabase | undefined> {
         PRIMARY KEY (worktree_id, rel_path)
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS l2_record (
-        content_sha BLOB NOT NULL,
+        context_sha BLOB NOT NULL,
         rel_path TEXT NOT NULL,
         kind TEXT NOT NULL,
-        context_sha BLOB NOT NULL,
+        content_sha BLOB NOT NULL,
         parse_error TEXT,
         issues_json TEXT,
         compact_json TEXT,
         last_used_s INTEGER NOT NULL,
-        PRIMARY KEY (content_sha, rel_path, kind, context_sha)
+        PRIMARY KEY (context_sha, rel_path, kind, content_sha)
       ) WITHOUT ROWID;
     `);
     return db;
@@ -303,24 +382,28 @@ export async function loadValidatedRepoAsync(
   root: string,
   policy: Policy,
   issues: Issue[],
-  { env = process.env }: { env?: Env } = {},
+  { env = process.env, onProgress }: { env?: Env; onProgress?: (phase: string) => void } = {},
 ): Promise<ValidatedLoadResult> {
+  const report = (phase: string) => onProgress?.(phase);
   // 1. Discover every file in exact `loadRepo` order (without reading bodies yet; skip findings/*/evidence).
   const items: WalkItem[] = [];
   const addWalk = (dir: string, re: RegExp, kindOf: RecordKind | ((rel: string) => RecordKind | undefined), strict = false) => {
     const start = items.length;
-    walkItems(dir, join(root, dir), (name) => re.test(name), kindOf, strict, items);
+    walkItems(dir, join(root, dir), (name) => re.test(name), kindOf, strict, items, root);
     return [start, items.length] as const;
   };
   const addAdapters = () => {
     const start = items.length;
-    walkItems("crosstest/adapters", join(root, "crosstest/adapters"), (_name, rel) => isAdapterRecord(`/${rel}`), nodeKindOf, true, items);
+    walkItems("crosstest/adapters", join(root, "crosstest/adapters"), (_name, rel) => isAdapterRecord(`/${rel}`), nodeKindOf, true, items, root);
     return [start, items.length] as const;
   };
 
-  // Same order as `loadRepoWith`: nodes (graph, explainer, proofs, vectors, adapters), pins, tasks, findings, reviews, decisions, leads, graveyard, coverage, people.
+  // Same order as `loadRepoWith`: nodes (graph, web/digests, web/topics, explainer, proofs, vectors, adapters), pins, tasks, findings, reviews, decisions, leads, graveyard, coverage, people.
   const nodesStart = items.length;
   addWalk("graph", /^(CON|SPC|COD|IMP|QST)-.+\.md$/, nodeKindOf);
+  addWalk("web/digests", /^DIG-.+\.md$/, nodeKindOf);
+  addWalk("web/topics", /^TOP-.+\.md$/, nodeKindOf);
+  addWalk("web/dossiers", /^DOS-.+\.md$/, nodeKindOf);
   addWalk("explainer/modules", /^EXP-.+\.md$/, nodeKindOf);
   addWalk("proofs/registry", /^PRF-.+\.md$/, nodeKindOf);
   addWalk("crosstest/vectors", /^TVS-.+\.md$/, nodeKindOf);
@@ -337,17 +420,25 @@ export async function loadValidatedRepoAsync(
     decisionsRange: readonly [number, number];
     withdrawalIdx: number;
   }
+  let rootReal = "";
+  try {
+    rootReal = realpathSync(root);
+  } catch {
+    rootReal = "";
+  }
   const findingSpecs: FindingSpec[] = [];
   const fbase = join(root, "findings");
-  if (existsSync(fbase)) {
+  if (existsSync(fbase) && isContainedPath(fbase, rootReal)) {
+    const fbaseSym = lstatSync(fbase).isSymbolicLink();
     for (const name of readdirSync(fbase).sort()) {
       if (!/^FND-\d{6,}$/.test(name)) continue;
       const dir = join(fbase, name);
+      if (!isContainedPath(dir, rootReal)) continue;
       const fp = join(dir, "finding.md");
-      if (!existsSync(fp)) continue;
+      if (!existsSync(fp) || !isContainedPath(fp, rootReal)) continue;
       const dirRel = `findings/${name}`;
       const findingIdx = items.length;
-      const dirSym = lstatSync(dir).isSymbolicLink();
+      const dirSym = fbaseSym || lstatSync(dir).isSymbolicLink();
       items.push({ abs: fp, rel: `${dirRel}/finding.md`, kind: "finding", strict: false, isSymlink: dirSym || lstatSync(fp).isSymbolicLink() });
       const reviewsRange = addWalk(`${dirRel}/reviews`, /^REV-\d+\.md$/, "review");
       const decisionsRange = addWalk(`${dirRel}/decisions`, /^DEC-\d+\.md$/, "decision");
@@ -355,7 +446,7 @@ export async function loadValidatedRepoAsync(
       for (let i = decisionsRange[0]; i < decisionsRange[1]; i++) items[i]!.parentFindingIdx = findingIdx;
       const wp = join(dir, "withdrawal.md");
       let withdrawalIdx = -1;
-      if (existsSync(wp)) {
+      if (existsSync(wp) && isContainedPath(wp, rootReal)) {
         withdrawalIdx = items.length;
         items.push({ abs: wp, rel: `${dirRel}/withdrawal.md`, kind: "withdrawal", strict: false, isSymlink: dirSym || lstatSync(wp).isSymbolicLink(), parentFindingIdx: findingIdx });
       }
@@ -370,8 +461,11 @@ export async function loadValidatedRepoAsync(
   const [coverageStart, coverageEnd] = addWalk("findings/coverage", /^COV-.+\.md$/, "coverage");
   const [peopleStart, peopleEnd] = addWalk("people", /^u\d+\.md$/, "person");
 
+  report(`discovered ${items.length} record files (${pinsEnd - pinsStart} baseline pins)`);
+
   // 2. Read baseline pins first (few files, needed for quote lint, pin citations, and context_sha).
   const pinItems = items.slice(pinsStart, pinsEnd);
+  report(`reading ${pinItems.length} baseline pins`);
   const pinBuffers: (Buffer | undefined)[] = Array.from({ length: pinItems.length });
   const pinData: PinFrontMatter[] = [];
   await runPool(pinItems.length, IO_CONCURRENCY, async (i) => {
@@ -394,6 +488,7 @@ export async function loadValidatedRepoAsync(
   const streamed = streamChecksWhileLoading(pinData, policy);
   const loaded: (RecordFile<unknown> | undefined)[] = Array.from({ length: items.length });
   const cacheDir = resolveCacheDir(root, env);
+  report(cacheDir ? `opening validation cache at ${cacheDir}` : "loading records without cache");
   const db = cacheDir ? await openCacheDb(cacheDir) : undefined;
   let cacheStats: { l1Hits: number; l2Hits: number; misses: number } | undefined;
 
@@ -401,11 +496,13 @@ export async function loadValidatedRepoAsync(
     try {
       const worktreeId = realpathSync(root);
       const contextSha = computeContextSha(root, pinItems, pinBuffers);
-      const nowNs = BigInt(Date.now()) * 1_000_000n;
-      const nowS = Math.floor(Date.now() / 1000);
+      // One clock read for the whole run: L1 `written_ns` and L2 `last_used_s` describe the same instant.
+      const nowMs = Date.now();
+      const nowNs = BigInt(nowMs) * 1_000_000n;
+      const nowS = Math.floor(nowMs / 1000);
 
-      // Stat all non-symlink files concurrently first, then stream the SQLite JOIN cursor directly into `loaded[]`
-      // without materializing a 25k-entry `warmMap` of `compact_json` strings.
+      // Stream the SQLite JOIN cursor directly into `loaded[]`, statting each candidate synchronously on the fly
+      // (avoids 35k async stat Promises, a 35k StatInfo array, and 70k BigInt fields on warm runs).
       const idxByRel = new Map<string, number>();
       for (let i = 0; i < items.length; i++) idxByRel.set(items[i]!.rel, i);
 
@@ -416,21 +513,8 @@ export async function loadValidatedRepoAsync(
         mtimeNs: bigint;
         ctimeNs: bigint;
       }
-      const stats: (StatInfo | undefined)[] = Array.from({ length: items.length });
-      await runPool(items.length, IO_CONCURRENCY, async (i) => {
-        const it = items[i]!;
-        if (it.isSymlink) return;
-        try {
-          const st = await stat(it.abs, { bigint: true });
-          if (st.isFile()) {
-            stats[i] = { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
-          }
-        } catch {
-          // will be handled on read
-        }
-      });
 
-      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE content_sha = ? AND rel_path = ? AND kind = ? AND context_sha = ?");
+      const getL2 = db.query("SELECT parse_error, issues_json, compact_json FROM l2_record WHERE context_sha = ? AND rel_path = ? AND kind = ? AND content_sha = ?");
 
       let l1Hits = 0;
       let l2Hits = 0;
@@ -469,20 +553,23 @@ export async function loadValidatedRepoAsync(
         const i = idxByRel.get(w.rel_path);
         if (i === undefined || hitMask[i]) continue;
         const it = items[i]!;
-        const st = stats[i];
+        if (it.isSymlink || w.kind !== (it.kind ?? "")) continue;
+        let st;
+        try {
+          st = statSync(it.abs, { bigint: true });
+        } catch {
+          continue;
+        }
         if (
-          !it.isSymlink &&
-          st &&
-          w.kind === (it.kind ?? "") &&
-          w.dev === st.dev &&
-          w.ino === st.ino &&
-          w.size === st.size &&
+          st.isFile() &&
+          w.dev === Number(st.dev) &&
+          w.ino === Number(st.ino) &&
+          w.size === Number(st.size) &&
           BigInt(w.mtime_ns) === st.mtimeNs &&
           BigInt(w.ctime_ns) === st.ctimeNs &&
           st.mtimeNs < BigInt(w.written_ns) - RACY_NS
         ) {
           hitMask[i] = 1;
-          stats[i] = undefined;
           if (it.parentFindingIdx !== undefined || w.parse_error !== null) pendingRows.set(i, w);
           else applyRow(i, it, w);
           l1Hits++;
@@ -492,6 +579,7 @@ export async function loadValidatedRepoAsync(
 
       const toRead: number[] = [];
       for (let i = 0; i < items.length; i++) if (!hitMask[i]) toRead.push(i);
+      report(`cache: ${l1Hits} up-to-date file(s), reading and checking ${toRead.length}`);
 
       // Queue DB writes to flush in one transaction.
       const l1Writes: [string, string, number, number, number, string, string, string, Buffer][] = [];
@@ -500,6 +588,20 @@ export async function loadValidatedRepoAsync(
       // Process misses in bounded chunks so we never hold all raw file buffers in RAM at once.
       for (let offset = 0; offset < toRead.length; offset += UNCACHED_CHUNK) {
         const chunkIndices = toRead.slice(offset, offset + UNCACHED_CHUNK);
+        report(`reading and checking records: ${offset}/${toRead.length} changed files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new)`);
+        const chunkStats: (StatInfo | undefined)[] = Array.from({ length: chunkIndices.length });
+        for (let k = 0; k < chunkIndices.length; k++) {
+          const it = items[chunkIndices[k]!]!;
+          if (it.isSymlink) continue;
+          try {
+            const st = statSync(it.abs, { bigint: true });
+            if (st.isFile()) {
+              chunkStats[k] = { dev: Number(st.dev), ino: Number(st.ino), size: Number(st.size), mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs };
+            }
+          } catch {
+            // will be handled on read
+          }
+        }
         const bufs: (Buffer | Error)[] = Array.from({ length: chunkIndices.length });
         await runPool(chunkIndices.length, IO_CONCURRENCY, async (k) => {
           const idx = chunkIndices[k]!;
@@ -521,7 +623,7 @@ export async function loadValidatedRepoAsync(
           }
           const contentSha = sha256Bytes(raw);
           const kindStr = it.kind ?? "";
-          const l2 = getL2.get(contentSha, it.rel, kindStr, contextSha) as L2Row | null;
+          const l2 = getL2.get(contextSha, it.rel, kindStr, contentSha) as L2Row | null;
           if (l2) {
             if (it.parentFindingIdx !== undefined || l2.parse_error !== null) pendingRows.set(idx, l2);
             else applyRow(idx, it, l2);
@@ -536,20 +638,19 @@ export async function loadValidatedRepoAsync(
               const issuesJson = serializePrechecked(pre);
               const compactJson = JSON.stringify(rec.data);
               loaded[idx] = rec;
-              l2Writes.push([contentSha, it.rel, kindStr, contextSha, null, issuesJson, compactJson, nowS]);
+              l2Writes.push([contextSha, it.rel, kindStr, contentSha, null, issuesJson, compactJson, nowS]);
             } catch (e) {
               const msg = (e as Error).message;
               if (it.strict) throw e;
               const stripped = msg.replace(`${it.rel}: `, "");
               pendingRows.set(idx, { parse_error: stripped, issues_json: null, compact_json: null });
-              l2Writes.push([contentSha, it.rel, kindStr, contextSha, stripped, null, null, nowS]);
+              l2Writes.push([contextSha, it.rel, kindStr, contentSha, stripped, null, null, nowS]);
             }
           }
-          const st = stats[idx];
+          const st = chunkStats[k];
           if (!it.isSymlink && st) {
             l1Writes.push([worktreeId, it.rel, st.dev, st.ino, st.size, st.mtimeNs.toString(), st.ctimeNs.toString(), nowNs.toString(), contentSha]);
           }
-          stats[idx] = undefined;
         }
       }
 
@@ -566,6 +667,7 @@ export async function loadValidatedRepoAsync(
         }
       }
 
+      report(`read and checked ${items.length} files (${l1Hits} cached, ${l2Hits} content hits, ${misses} new); writing cache`);
       // Flush writes in one transaction (fail-open on busy/error).
       if (l1Writes.length > 0 || l2Writes.length > 0) {
         try {
@@ -573,14 +675,13 @@ export async function loadValidatedRepoAsync(
             "INSERT OR REPLACE INTO l1_stat (worktree_id, rel_path, dev, ino, size, mtime_ns, ctime_ns, written_ns, content_sha) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
           );
           const putL2 = db.query(
-            "INSERT OR REPLACE INTO l2_record (content_sha, rel_path, kind, context_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO l2_record (context_sha, rel_path, kind, content_sha, parse_error, issues_json, compact_json, last_used_s) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
           );
           db.exec("BEGIN IMMEDIATE");
           for (const w of l1Writes) putL1.run(...w);
           for (const w of l2Writes) putL2.run(...w);
           if (l2Writes.length > 0) {
-            const cnt = (db.query("SELECT COUNT(*) AS n FROM l2_record").get() as { n: number } | null)?.n ?? 0;
-            if (cnt > PRUNE_THRESHOLD) db.query("DELETE FROM l2_record WHERE last_used_s < ?").run(nowS - PRUNE_AGE_S);
+            db.query("DELETE FROM l2_record WHERE context_sha != ? AND last_used_s < ?").run(contextSha, nowS - PRUNE_AGE_S);
           }
           db.exec("COMMIT");
         } catch {
@@ -593,13 +694,15 @@ export async function loadValidatedRepoAsync(
       if ((e as Error).message?.includes("ADP-")) throw e;
       loaded.fill(undefined);
       issues.length = 0;
-      await loadUncachedAsync(items, loaded, issues, streamed.onRecord);
+      report("cache unavailable; loading records uncached");
+      await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
     } finally {
       try { db.close(); } catch { /* ignore */ }
     }
   } else {
-    await loadUncachedAsync(items, loaded, issues, streamed.onRecord);
+    await loadUncachedAsync(items, loaded, issues, streamed.onRecord, report);
   }
+  report("assembling repository records");
 
   // 3. Assemble RepoContent in exact `loadRepo` bucket order.
   const sliceLoaded = <F>(start: number, end: number): RecordFile<F>[] => {
@@ -620,12 +723,12 @@ export async function loadValidatedRepoAsync(
       reviews: sliceLoaded<ReviewFrontMatter>(spec.reviewsRange[0], spec.reviewsRange[1]),
       decisions: sliceLoaded<DecisionFrontMatter>(spec.decisionsRange[0], spec.decisionsRange[1]),
       withdrawal: spec.withdrawalIdx >= 0 ? (loaded[spec.withdrawalIdx] as RecordFile<WithdrawalFrontMatter> | undefined) : undefined,
-      evidence: [],
+      evidence: safeWalk(join(root, spec.dirRel, "evidence"), () => true, root).map((p) => repoPath(root, p)),
     });
   }
 
   const currentPath = join(root, "baseline", "CURRENT");
-  const baselineCurrent = existsSync(currentPath) ? readFileSync(currentPath, "utf8").trim() : "R0";
+  const baselineCurrent = existsSync(currentPath) && isContainedPath(currentPath, rootReal) ? readFileSync(currentPath, "utf8").trim() : "R0";
   const repo: RepoContent = {
     root,
     baselineCurrent,
@@ -640,6 +743,15 @@ export async function loadValidatedRepoAsync(
     coverage: sliceLoaded<Record<string, unknown>>(coverageStart, coverageEnd),
     people: sliceLoaded<PersonFile>(peopleStart, peopleEnd),
     governance: loadGovernance(root, issues),
+    campaigns: loadCampaignsSync(
+      root,
+      {
+        walk: (dir, pred) => safeWalk(dir, pred, root),
+        read: (p) => readFileSync(p, "utf8"),
+      },
+      repoPath,
+      issues,
+    ),
   };
 
   return { repo, prechecked: streamed.results, pinIssuesByPath: streamed.pinIssuesByPath, cacheStats };
@@ -651,6 +763,7 @@ async function loadUncachedAsync(
   loaded: (RecordFile<unknown> | undefined)[],
   issues: Issue[],
   onRecord: (rec: RecordFile<unknown>, kind: RecordKind | undefined) => void,
+  report: (phase: string) => void = () => {},
 ): Promise<void> {
   const readChunk = async (offset: number): Promise<(string | Error)[]> => {
     const end = Math.min(offset + UNCACHED_CHUNK, items.length);
@@ -666,6 +779,7 @@ async function loadUncachedAsync(
   };
   let nextPromise = items.length > 0 ? readChunk(0) : undefined;
   for (let offset = 0; offset < items.length; offset += UNCACHED_CHUNK) {
+    report(`reading and checking records: ${offset}/${items.length} files`);
     const texts = await nextPromise!;
     const nextOffset = offset + UNCACHED_CHUNK;
     // Overlap I/O for the next chunk with synchronous parsing/validation of the current chunk.

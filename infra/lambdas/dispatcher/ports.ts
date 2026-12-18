@@ -7,6 +7,8 @@ import type { JobsTablePort, Market } from "./jobs.ts";
 export interface CompareFile {
   filename: string;
   status: string; // added | modified | removed | renamed | ...
+  /** Git blob SHA when returned by GitHub's compare API; used to compute deterministic content hashes. */
+  sha?: string;
 }
 
 export interface DispatcherGithubPort {
@@ -14,6 +16,10 @@ export interface DispatcherGithubPort {
   compareCommits(base: string, head: string): Promise<{ files: CompareFile[] }>;
   /** GET /repos/{owner}/{repo}/tarball/{ref}: the archive as a stream, never buffered or unpacked here. */
   downloadTarballArchive(ref: string): Promise<{ body: ReadableStream<Uint8Array>; contentLength?: number }>;
+  /** Optional GET /repos/{owner}/{repo}/contents/{path}?ref={ref} to inspect declarative `witness.json` metadata. */
+  getFileText?(path: string, ref: string): Promise<string | undefined>;
+  /** Optional live PR check to verify `state === "open"` (and head/base) before consuming quota or launching VMs. */
+  getPr?(prNumber: number): Promise<{ state: string; head_sha?: string; base_ref?: string } | undefined>;
 }
 
 export interface QuotaConsumeRequest {
@@ -98,6 +104,8 @@ export interface DispatcherConfig {
   tarballMaxBytes: number;
   enabledJobTypes: string[];
   baseRef: string; // default branch for the touched-path diff
+  /** Configured target content repository (`owner/repo`, from `CONTENT_REPO`). When set, events for other repos are ignored. */
+  contentRepo?: string;
   /** Deferral retry interval when a cap is full, and the number of deferrals before the event is dropped. */
   capRetrySeconds: number;
   maxDeferrals: number;

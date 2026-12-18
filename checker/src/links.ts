@@ -70,6 +70,7 @@ export function checkLinks(index: RepoIndex, policy: Policy): LinkCheckResult {
   const seenInt = canPack ? new Map<number, string>() : undefined;
   const seenStr = canPack ? undefined : new Map<string, string>();
 
+  const seenUrl = new Map<string, string>();
   for (const node of index.nodes.values()) {
     const nLinks = node.links;
     for (let i = 0; i < nLinks.length; i++) {
@@ -85,11 +86,22 @@ export function checkLinks(index: RepoIndex, policy: Policy): LinkCheckResult {
         continue;
       }
       if (isUrl(l.target)) {
-        if (!rule.to.includes("url")) issues.push(err(node.path, "link.url-target", `${where()}: only cites may point at an external URL`));
+        if (!rule.to.includes("url")) {
+          issues.push(err(node.path, "link.url-target", `${where()}: only cites may point at an external URL`));
+        } else {
+          const urlKey = `${node.id}\0${l.type}\0${l.target}`;
+          const prev = seenUrl.get(urlKey);
+          if (prev) issues.push(err(node.path, "link.duplicate", `${where()}: duplicate of link in ${prev}`));
+          else seenUrl.set(urlKey, node.path);
+        }
         continue;
       }
       if (l.target === node.id) {
         issues.push(err(node.path, "link.self", `${where()}: a node cannot link to itself`));
+        continue;
+      }
+      if (l.type === "about" && /^IMN-\d{6,}$/.test(l.target)) {
+        // Implementer focus entries (`IMN-NNNNNN`) live in the Task API database rather than git.
         continue;
       }
       const target = index.nodes.get(l.target);

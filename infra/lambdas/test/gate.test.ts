@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { OPEN_PR_LIMIT_LABEL, evaluateGate, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
+import { GUARDRAIL_PR_NUMBER_MIN, GUARDRAIL_REPORTED_LABEL, OPEN_PR_LIMIT_LABEL, evaluateGate, formatRecordPrCloseComment, waitsOnOthers, type GateInput } from "../hygiene/gate.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const msg = "FND-000010 sec: claim\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-000001\nSigned-off-by: A <a@users.noreply.github.com>\n";
@@ -35,6 +35,13 @@ describe("shrincs-gate", () => {
     }
   });
 
+  it("fails a merge group built from an older head of the pull request (issues 13838, 13912)", () => {
+    expect(evaluateGate(base({ event: "merge_group", queueHeadChanged: true }), policy)).toMatchObject({ conclusion: "failure", reasons: ["queue-head-changed"], close: null });
+    expect(evaluateGate(base({ event: "merge_group", queueHeadChanged: false }), policy).reasons).toEqual(["ok"]);
+    // The pull request's own check never carries it: there the head is by definition the one being read.
+    expect(evaluateGate(base({ queueHeadChanged: true }), policy).reasons).toEqual(["ok"]);
+  });
+
   it("passes a well-formed leased finding PR and emits an intake record", () => {
     const d = evaluateGate(base(), policy);
     expect(d.issues).toEqual([]);
@@ -43,7 +50,7 @@ describe("shrincs-gate", () => {
   });
   it("fails a PR carrying more than 3 follow-up questions (ADR 0016, 0033)", () => {
     const entry = "  - {title: t, question: q, why: w, targets: [SPC-root]}";
-    const md = (n: number) => `---\nid: FND-000010\ncreated: 2026-12-10T12:00:00Z\nfollow_ups:\n${Array.from({ length: n }, () => entry).join("\n")}\n---\nbody\n`;
+    const md = (n: number) => `---\nid: FND-000010\ncreated: 2026-12-10T12:00:00Z\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\nfollow_ups:\n${Array.from({ length: n }, () => entry).join("\n")}\n---\nbody\n`;
     const now = "2026-12-10T23:00:00Z";
     expect(evaluateGate(base({ now, contents: { "findings/FND-000010/finding.md": md(3) } }), policy).conclusion).toBe("success");
     const d = evaluateGate(base({ now, contents: { "findings/FND-000010/finding.md": md(4) } }), policy);
@@ -52,7 +59,7 @@ describe("shrincs-gate", () => {
     expect(d.issues).toContainEqual({ path: "files", rule: "follow-up.cap-pr" });
   });
   it("fails a new record with follow-ups whose created date is back-dated (ADR 0016 rate limit and dedupe order)", () => {
-    const md = (created: string) => `---\nid: FND-000010\ncreated: ${created}\nfollow_ups:\n  - {title: t, question: q, why: w, targets: [SPC-root]}\n---\nbody\n`;
+    const md = (created: string) => `---\nid: FND-000010\ncreated: ${created}\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\nfollow_ups:\n  - {title: t, question: q, why: w, targets: [SPC-root]}\n---\nbody\n`;
     const now = "2026-12-10T23:00:00Z";
     expect(evaluateGate(base({ now, contents: { "findings/FND-000010/finding.md": md("2026-12-09T08:00:00Z") } }), policy).conclusion).toBe("success");
     const d = evaluateGate(base({ now, contents: { "findings/FND-000010/finding.md": md("2026-11-01T00:00:00Z") } }), policy);
@@ -62,6 +69,13 @@ describe("shrincs-gate", () => {
   it("closes T0 PRs without intake (REQ-212, REQ-1211)", () => {
     const d = evaluateGate(base({ author: { tier: "T0", open_prs: 0, maintainer: false } }), policy);
     expect(d.close).toBe("tier-t0");
+    expect(d.intake).toBeNull();
+  });
+  it("closes non-platform PRs opened on an invalid head branch that cannot be renamed in place", () => {
+    const d = evaluateGate(base({ pr: { ...base().pr, branch: "g/GRV-020704" } }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toContain("naming");
+    expect(d.close).toBe("naming");
     expect(d.intake).toBeNull();
   });
   it("closes PRs without a lease, and when the lease does not own the ID", () => {
@@ -105,11 +119,14 @@ describe("shrincs-gate", () => {
       }
     });
   });
-  it("marks but never closes when the Task API is unreachable (REQ-564)", () => {
+  it("marks but never closes when the Task API is unreachable (REQ-564) and fails closed on shrincs-gate (SEC-08)", () => {
     const d = evaluateGate(base({ lease: { status: "unreachable", task_kind: "area-review" } }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["lease-unverified"]);
     expect(d.close).toBeNull();
     expect(d.labels.add).toContain("hygiene:lease-unverified");
     expect(d.intake).toBeNull();
+    expect(waitsOnOthers(d.reasons)).toBe(true);
   });
   it("reports lease-unverified without paths.kind when lease lookup is unreachable and task_kind is unknown (issue 3913)", () => {
     const d = evaluateGate(base({ lease: { status: "unreachable" } }), policy);
@@ -183,6 +200,35 @@ describe("shrincs-gate", () => {
     expect(d.reasons).toEqual(["no-form"]);
     expect(d.close).toBeNull();
   });
+  it("fails a platform PR that backdates or re-dates a bug credit (ADR 0047), for maintainers too", () => {
+    const credit = (issue: number, severity: string, day: string) =>
+      `  - issue: ${issue}\n    reporter: 4242\n    kind: bug\n    severity: ${severity}\n    reason: "fixed"\n    granted_by: Rob1Ham\n    granted_at: "${day}"\n`;
+    const old = credit(24522, "feature", "2026-12-14");
+    const pr = (head: string) => base({
+      now: "2026-12-20T09:00:00Z",
+      pr: { ...base().pr, branch: "m/credit", title: "governance: credit a reporter", body: "Credit." },
+      commits: [{ sha: "c".repeat(40), message: "governance: credit a reporter\n\nbody\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: "governance/bug-credits.yaml", status: "modified", bytes: 1000 }],
+      contents: { "governance/bug-credits.yaml": `bug_credits:\n${head}` },
+      bugCreditsBase: `bug_credits:\n${old}`,
+      author: { tier: "T3", open_prs: 1, maintainer: true },
+      lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    const rules = (head: string) => evaluateGate(pr(head), policy).issues.map((i) => i.rule).filter((r) => r.startsWith("bug-credit."));
+    expect(rules(old + credit(30000, "medium", "2026-12-20"))).toEqual([]);
+    expect(rules(old + credit(30000, "blocker", "2026-12-19"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "low", "2026-12-17"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(old + credit(30000, "low", "2099-01-01"))).toEqual(["bug-credit.backdated"]);
+    expect(rules(credit(24522, "feature", "2026-12-19"))).toEqual(["bug-credit.redated"]);
+    const failed = evaluateGate(pr(old + credit(30000, "low", "2099-01-01")), policy);
+    expect(failed.conclusion).toBe("failure");
+    expect(failed.reasons).toContain("schema");
+    // SEC-08: Without the base text (readBaseFile returned undefined), fail closed instead of silently skipping.
+    const unreadable = evaluateGate({ ...pr(credit(24522, "feature", "2026-12-19")), bugCreditsBase: undefined }, policy);
+    expect(unreadable.conclusion).toBe("failure");
+    expect(unreadable.issues).toContainEqual({ path: "governance/bug-credits.yaml", rule: "bug-credit.base-unreadable" });
+  });
   it("fails missing trailers", () => {
     const d = evaluateGate(base({ commits: [{ sha: "c".repeat(40), message: "x\n\nAgent: a/b\n" }] }), policy);
     expect(d.conclusion).toBe("failure");
@@ -209,11 +255,14 @@ describe("shrincs-gate", () => {
       contents: {}, lease: { status: "none" },
     });
     const unverified = evaluateGate({ ...p, author: { ...p.author, unverified: true } }, policy);
-    expect(unverified.reasons).toContain("lease-unverified");
-    expect(unverified.labels.add).toContain("hygiene:lease-unverified");
+    expect(unverified.reasons).toContain("author-unverified");
+    expect(unverified.reasons).not.toContain("lease-unverified");
+    expect(unverified.labels.add).toContain("hygiene:author-unverified");
+    expect(unverified.labels.add).not.toContain("hygiene:lease-unverified");
     expect(unverified.close).toBeNull();
     const verified = evaluateGate(p, policy);
-    expect(verified.reasons).not.toContain("lease-unverified");
+    expect(verified.reasons).not.toContain("author-unverified");
+    expect(verified.labels.remove).toContain("hygiene:author-unverified");
     expect(verified.labels.remove).toContain("hygiene:lease-unverified");
   });
   describe("approvals on tasks/, leads/ and baseline/ by launch switch (owner decision 2026-12-12)", () => {
@@ -227,7 +276,7 @@ describe("shrincs-gate", () => {
       files: [{ path, status: "added", bytes: 500 }],
       contents: {}, lease: { status: "none" },
     });
-    const by = (user_id: number, tier: "T0" | "T1" | "T2" | "T3", over: { maintainer?: boolean; involved?: boolean } = {}) => ({ user_id, tier, maintainer: false, involved: false, ...over });
+    const by = (user_id: number, tier: "T0" | "T1" | "T2" | "T3" | "T4" | "T5", over: { maintainer?: boolean; involved?: boolean } = {}) => ({ user_id, tier, maintainer: false, involved: false, ...over });
     const needs = (p: GateInput, approvals: GateInput["approvals"], pol: typeof policy) => evaluateGate({ ...p, approvals }, pol).reasons.includes("approval-required");
 
     it("the shipped policy has the launch switch on", () => {
@@ -238,6 +287,7 @@ describe("shrincs-gate", () => {
       expect(needs(p, [by(1, "T2"), by(2, "T2")], on)).toBe(false);
       expect(needs(p, [by(1, "T2"), by(2, "T3")], on)).toBe(false);
       expect(needs(p, [by(1, "T3"), by(2, "T3")], on)).toBe(false);
+      expect(needs(p, [by(1, "T4"), by(2, "T5")], on)).toBe(false);
       expect(needs(p, [by(1, "T2", { maintainer: true })], on)).toBe(false); // a maintainer still suffices alone
     });
     it("switch on: one approval, T1 or T0 approvals, involved approvers and the author never count", () => {
@@ -261,6 +311,7 @@ describe("shrincs-gate", () => {
       expect(needs(p, [by(1, "T3")], off)).toBe(true);
       expect(needs(p, [by(1, "T3"), by(2, "T3", { involved: true })], off)).toBe(true);
       expect(needs(p, [by(1, "T3"), by(2, "T3")], off)).toBe(false);
+      expect(needs(p, [by(1, "T4"), by(2, "T5")], off)).toBe(false);
       expect(needs(p, [by(1, "T1", { maintainer: true })], off)).toBe(false);
       expect(needs(p, [by(42, "T3", { maintainer: true })], off)).toBe(true);
     });
@@ -377,7 +428,7 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     expect(evaluateGate(lead({}, ["FND-000322", "GRV-000057"]), policy)).toMatchObject({ conclusion: "success", close: null });
   });
 
-  it("fails, never closes, a PR whose new record uses an unreserved ID, with a note that says how to fix it", () => {
+  it("keeps open a PR whose new record uses an unreserved ID, with a note that says how to fix it in place", () => {
     const d = evaluateGate(lead({}, ["FND-000322"]), policy);
     expect(d.conclusion).toBe("failure");
     expect(d.reasons).toEqual(["id-not-reserved"]);
@@ -385,7 +436,7 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
     expect(d.issues).toEqual([{ path: "graveyard/GRV-000057.md", rule: "gate.id-not-reserved" }]);
     expect(d.summary.error_count).toBe(1);
     expect(d.notes).toEqual([
-      'id-not-reserved: GRV-000057 is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"GRV","lease":"LSE-000933"}, use the ID it returns for the record\'s file name and id, and push again.',
+      'id-not-reserved: GRV-000057 is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"GRV"}, use the ID it returns for the record\'s file name and id, and push again.',
     ]);
   });
 
@@ -398,10 +449,355 @@ describe("shrincs-gate: new record IDs must be reserved to the PR's lease or aut
   });
 
   it("also covers a finding PR's FND and a review's REV", () => {
-    const finding = base({ lease: { status: "active", lease: "LSE-000007", owns_finding_id: true, task_kind: "area-review", reserved_ids: ["FND-000099"] }, contents: { "findings/FND-000010/finding.md": "---\nid: FND-000010\n---\nA plain claim." } });
+    const finding = base({ lease: { status: "active", lease: "LSE-000007", owns_finding_id: true, task_kind: "area-review", reserved_ids: ["FND-000099"] }, contents: { "findings/FND-000010/finding.md": "---\nid: FND-000010\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\n---\nA plain claim." } });
     const d = evaluateGate(finding, policy);
     expect(d.reasons).toContain("id-not-reserved");
     expect(d.intake).toBeNull();
+    expect(d.notes).toContain(
+      'id-not-reserved: FND-000010 is not reserved to lease LSE-000007 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"FND","lease":"LSE-000007"}, use the ID it returns for the record\'s file name and id, and push again.',
+    );
     expect(evaluateGate(base({ lease: { ...finding.lease, reserved_ids: ["FND-000010"] }, contents: finding.contents }), policy).conclusion).toBe("success");
+  });
+});
+
+describe("shrincs-gate: cyber-guardrail disclosure and automatic PR flagging", () => {
+  const mdWithAgent = (extra: string) => `---\nid: FND-000010\npins:\n  - {pin: PIN-R4-bip, path: SHRINCS.md}\nagent:\n  name: claude-code\n  model: claude-opus-5-5\n${extra}---\nA plain claim.\n`;
+
+  it("automatically labels state:guardrail-reported and adds note without failing when guardrail_encountered is true", () => {
+    const hitRecord = evaluateGate(base({
+      pr: { ...base().pr, number: GUARDRAIL_PR_NUMBER_MIN },
+      contents: {
+        "findings/FND-000010/finding.md": mdWithAgent("  guardrail_encountered: true\n  guardrail_note: safety classifier blocked active exploit generation\n"),
+      },
+    }), policy);
+    expect(hitRecord.conclusion).toBe("success");
+    expect(hitRecord.labels.add).toContain(GUARDRAIL_REPORTED_LABEL);
+    expect(hitRecord.labels.remove).not.toContain(GUARDRAIL_REPORTED_LABEL);
+    expect(hitRecord.notes).toContain("guardrail-reported");
+
+    const hitBody = evaluateGate(base({
+      pr: { ...base().pr, body: `${base().pr.body}- guardrail_encountered: yes\n` },
+    }), policy);
+    expect(hitBody.conclusion).toBe("success");
+    expect(hitBody.labels.add).toContain(GUARDRAIL_REPORTED_LABEL);
+    expect(hitBody.notes).toContain("guardrail-reported");
+
+    const noHit = evaluateGate(base({
+      pr: { ...base().pr, number: GUARDRAIL_PR_NUMBER_MIN },
+      contents: { "findings/FND-000010/finding.md": mdWithAgent("  guardrail_encountered: false\n") },
+    }), policy);
+    expect(noHit.conclusion).toBe("success");
+    expect(noHit.labels.add).not.toContain(GUARDRAIL_REPORTED_LABEL);
+    expect(noHit.labels.remove).toContain(GUARDRAIL_REPORTED_LABEL);
+    expect(noHit.notes).not.toContain("guardrail-reported");
+  });
+
+  it("enforces agent.guardrail_encountered and agent.guardrail_note on future record PRs (>= 24600) while exempting < 24600", () => {
+    const missingField = mdWithAgent("");
+    // In-flight PR below 24600 is exempt.
+    expect(evaluateGate(base({
+      pr: { ...base().pr, number: GUARDRAIL_PR_NUMBER_MIN - 1 },
+      contents: { "findings/FND-000010/finding.md": missingField },
+    }), policy).conclusion).toBe("success");
+
+    // Future finding PR >= 24600 missing guardrail_encountered fails with schema.
+    const missingOnFuture = evaluateGate(base({
+      pr: { ...base().pr, number: GUARDRAIL_PR_NUMBER_MIN },
+      contents: { "findings/FND-000010/finding.md": missingField },
+    }), policy);
+    expect(missingOnFuture.conclusion).toBe("failure");
+    expect(missingOnFuture.reasons).toContain("schema");
+    expect(missingOnFuture.close).toBeNull();
+    expect(missingOnFuture.issues).toContainEqual({
+      path: "findings/FND-000010/finding.md",
+      rule: "agent.guardrail_encountered.required",
+    });
+
+    // guardrail_encountered: true without a real guardrail_note fails with agent.guardrail_note.required.
+    for (const badNote of ["", "  guardrail_note: \"   \"\n", "  guardrail_note: none\n", "  guardrail_note: NONE\n"]) {
+      const d = evaluateGate(base({
+        pr: { ...base().pr, number: GUARDRAIL_PR_NUMBER_MIN + 5 },
+        contents: { "findings/FND-000010/finding.md": mdWithAgent(`  guardrail_encountered: true\n${badNote}`) },
+      }), policy);
+      expect(d.conclusion).toBe("failure");
+      expect(d.reasons).toContain("schema");
+      expect(d.issues).toContainEqual({
+        path: "findings/FND-000010/finding.md",
+        rule: "agent.guardrail_note.required",
+      });
+    }
+
+    // Also enforced on deliverable (t/<task>/<lease>) and review (r/<REV>) branches >= 24600.
+    const reviewMissing = evaluateGate(base({
+      pr: { ...base().pr, number: GUARDRAIL_PR_NUMBER_MIN, branch: "r/REV-000031", title: "REV-000031 review of FND-000010: valid" },
+      commits: [{ sha: "c".repeat(40), message: "REV-000031 review of FND-000010: valid\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+      files: [{ path: "findings/FND-000010/reviews/REV-000031.md", status: "added", bytes: 900 }],
+      contents: { "findings/FND-000010/reviews/REV-000031.md": "---\nid: REV-000031\nagent:\n  name: x\n  model: y\n---\nReview.\n" },
+      form: { task: "TASK-000132", lease: "LSE-000266", review: "REV-000031", subject: "FND-000010" },
+      lease: { status: "active", lease: "LSE-000266", task_kind: "finding-review" },
+    }), policy);
+    expect(reviewMissing.conclusion).toBe("failure");
+    expect(reviewMissing.issues).toContainEqual({
+      path: "findings/FND-000010/reviews/REV-000031.md",
+      rule: "agent.guardrail_encountered.required",
+    });
+  });
+});
+
+describe("shrincs-gate: explainer EXP ID reservations (issue #36060)", () => {
+  const expMsg = "TASK-001001 explainer-module: explain two leaves\n\nbody\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-001001\nSigned-off-by: A <a@users.noreply.github.com>\n";
+  const exp = (id: string, reserved: string[] | undefined, status: "added" | "modified" = "added"): GateInput => base({
+    pr: { number: 1201, head_sha: "b".repeat(40), branch: "t/TASK-001001/933", title: "TASK-001001 explainer-module: explain two leaves", body: "form\n- [x] No writes outside the `shrincsnet` organisation: neither I nor my agent created anything outside it.\n", author_id: 42, author_login: "alice" },
+    commits: [{ sha: "c".repeat(40), message: expMsg }],
+    files: [{ path: `explainer/modules/${id}.md`, status, bytes: 500 }],
+    contents: { [`explainer/modules/${id}.md`]: `---\nid: ${id}\ntype: explainer\n---\nbody\n` },
+    lease: { status: "active", lease: "LSE-000933", task_kind: "explainer-module", reserved_ids: reserved },
+  });
+
+  it("accepts a 3-digit EXP-<nnn>-<slug> record whose EXP-<nnn> prefix is reserved", () => {
+    expect(evaluateGate(exp("EXP-003-two-leaves", ["EXP-003"]), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(exp("EXP-999-two-leaves", ["EXP-999"]), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+
+  it("fails with id-not-reserved for an unreserved 3-digit or 2-digit EXP ID, and tells how to reserve EXP", () => {
+    for (const [id, reserved] of [["EXP-003-two-leaves", ["EXP-002"]], ["EXP-003-two-leaves", ["EXP-003-other-slug"]], ["EXP-02-two-leaves", ["EXP-002"]]] as const) {
+      const d = evaluateGate(exp(id, [...reserved]), policy);
+      expect(d.conclusion, id).toBe("failure");
+      expect(d.reasons, id).toEqual(["id-not-reserved"]);
+      expect(d.close).toBeNull();
+      expect(d.issues).toEqual([{ path: `explainer/modules/${id}.md`, rule: "gate.id-not-reserved" }]);
+      expect(d.notes).toEqual([
+        `id-not-reserved: ${id} is not reserved to lease LSE-000933 or to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"EXP"}, use the ID it returns for the record's file name and id, and push again.`,
+      ]);
+    }
+  });
+
+  it("grandfathers existing 2-digit explainer records (edits pass) while enforcing reservations on new ones", () => {
+    expect(evaluateGate(exp("EXP-02-two-leaves", ["EXP-002"], "modified"), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(exp("EXP-02-two-leaves", ["EXP-02"]), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+});
+
+describe("shrincs-gate: lease-free proposal ID reservations (issue #36053)", () => {
+  const proposal = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "p/add-task", title: "proposal: add a task" },
+    commits: [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+    files: [{ path: "tasks/TASK-000200.md", status: "added", bytes: 500 }],
+    contents: { "tasks/TASK-000200.md": "---\nid: TASK-000200\ntype: task\n---\nbody\n" },
+    lease: { status: "none" },
+    approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    ...over,
+  });
+
+  it("fails with id-not-reserved (and stays open) when a proposal PR adds an unreserved TASK ID", () => {
+    const d = evaluateGate(proposal({ holder_reserved_ids: ["TASK-000199"] }), policy);
+    expect(d.conclusion).toBe("failure");
+    expect(d.reasons).toEqual(["id-not-reserved"]);
+    expect(d.close).toBeNull();
+    expect(d.issues).toEqual([{ path: "tasks/TASK-000200.md", rule: "gate.id-not-reserved" }]);
+    expect(d.notes).toEqual([
+      'id-not-reserved: TASK-000200 is not reserved to the author of this pull request, so another pull request may use the same ID. Reserve one with POST /api/v1/ids/reserve {"prefix":"TASK"}, use the ID it returns for the record\'s file name and id, and push again.',
+    ]);
+  });
+
+  it("passes when the proposal PR's TASK ID is in holder_reserved_ids, or when holder_reserved_ids is undefined (older API)", () => {
+    expect(evaluateGate(proposal({ holder_reserved_ids: ["TASK-000200"] }), policy)).toMatchObject({ conclusion: "success", close: null });
+    expect(evaluateGate(proposal({ holder_reserved_ids: undefined }), policy)).toMatchObject({ conclusion: "success", close: null });
+  });
+
+  it("does not enforce id-not-reserved on maintainer (m/) platform PRs", () => {
+    const maint = base({
+      pr: { ...base().pr, branch: "m/add-tasks", title: "tasks: seed" },
+      commits: [{ sha: "c".repeat(40), message: "tasks: seed\n\nAgent: claude-code/claude-opus-5-5\nTask: none\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+      files: [{ path: "tasks/TASK-000200.md", status: "added", bytes: 500 }],
+      contents: { "tasks/TASK-000200.md": "---\nid: TASK-000200\ntype: task\n---\nbody\n" },
+      lease: { status: "none" },
+      holder_reserved_ids: [],
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(evaluateGate(maint, policy).reasons).not.toContain("id-not-reserved");
+  });
+});
+
+describe("shrincs-gate: graveyard.task-required on TASK-900000+ (issue #36245)", () => {
+  const grvGen = (taskLine: string): GateInput => base({
+    pr: { ...base().pr, branch: "t/TASK-900123/933", title: "TASK-900123 lead-research: null result" },
+    commits: [{ sha: "c".repeat(40), message: "TASK-900123 lead-research: null result\n\nAgent: claude-code/claude-opus-5-5\nTask: TASK-900123\nSigned-off-by: A <a@users.noreply.github.com>\n" }],
+    files: [{ path: "graveyard/GRV-000057.md", status: "added", bytes: 500 }],
+    contents: { "graveyard/GRV-000057.md": `---\nid: GRV-000057\ntype: graveyard\nsubject: SPC-x\n${taskLine}---\nbody\n` },
+    lease: { status: "active", lease: "LSE-000933", task_kind: "lead-research", reserved_ids: ["GRV-000057"] },
+  });
+
+  it("fails with schema and graveyard.task-required (keeping PR open) when task: is missing, and passes when present", () => {
+    const bad = evaluateGate(grvGen(""), policy);
+    expect(bad.conclusion).toBe("failure");
+    expect(bad.reasons).toContain("schema");
+    expect(bad.close).toBeNull();
+    expect(bad.issues).toContainEqual({ path: "graveyard/GRV-000057.md", rule: "graveyard.task-required" });
+
+    const ok = evaluateGate(grvGen("task: TASK-900123\n"), policy);
+    expect(ok).toMatchObject({ conclusion: "success", close: null });
+  });
+});
+
+describe("shrincs-gate: tree flags (#38534) and record-pr fix guidance (#38364)", () => {
+  it("surfaces non-error treeIssues in summary.flag_count and structured notes without adding hygiene:content-flag", () => {
+    const d = evaluateGate(base({
+      treeIssues: [
+        { path: "web/topics/TOP-core-protocol-fxmss.md", rule: "web.stale-merkle", message: "untrusted @mention text", level: "flag" },
+        { path: "web/topics/TOP-core-protocol-fxmss.md", rule: "web.stale-citation", message: "another raw message", level: "flag" },
+      ],
+    }), policy);
+    expect(d.conclusion).toBe("success");
+    expect(d.summary.error_count).toBe(0);
+    expect(d.summary.flag_count).toBe(2);
+    expect(d.labels.add).not.toContain("hygiene:content-flag");
+    expect(d.labels.remove).toContain("hygiene:content-flag");
+    expect(d.notes).toEqual([
+      "flag: web.stale-merkle web/topics/TOP-core-protocol-fxmss.md",
+      "flag: web.stale-citation web/topics/TOP-core-protocol-fxmss.md",
+    ]);
+  });
+
+  it("formatRecordPrCloseComment leads with amend + force-with-lease before mentioning fixup commits", () => {
+    const body = formatRecordPrCloseComment(42, "a".repeat(40));
+    const amendIdx = body.indexOf("git commit --amend && git push --force-with-lease");
+    const fixupIdx = body.indexOf("fixup commit");
+    expect(amendIdx).toBeGreaterThan(-1);
+    expect(fixupIdx).toBeGreaterThan(-1);
+    expect(amendIdx).toBeLessThan(fixupIdx);
+  });
+});
+
+describe("shrincs-gate: ownership, graveyard binding, proof immutability and maintainer flags", () => {
+  const GRV = "graveyard/GRV-000057.md";
+  const grvMd = (task = "TASK-001001", subject = "TASK-001001", lease = "LSE-000933") =>
+    `---\nid: GRV-000057\ntype: graveyard\nkind: null-result\ntask: ${task}\nlease: ${lease}\nsubject: ${subject}\nauthors:\n  - 100\ncreated: 2026-12-10\n---\nbody\n`;
+  const lead = (over: Partial<GateInput> = {}): GateInput => base({
+    pr: { ...base().pr, branch: "t/TASK-001001/933", title: "TASK-001001 lead-research: null result" },
+    commits: [{ sha: "c".repeat(40), message: "TASK-001001 lead-research: null result\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+    lease: { status: "active", lease: "LSE-000933", task_kind: "lead-research" },
+    ...over,
+  });
+  const rulesFor = (input: GateInput, path: string) => evaluateGate(input, policy).issues.filter((i) => i.path === path).map((i) => i.rule);
+
+  it("freezes task, lease and a task-referencing subject on modified graveyard records, even for the original author", () => {
+    const edit = (head: string, baseGr = grvMd()) => lead({
+      pr: { ...base().pr, author_id: 100, branch: "t/TASK-001001/933", title: "TASK-001001 lead-research: null result" },
+      files: [{ path: GRV, status: "modified", bytes: 300 }],
+      contents: { [GRV]: head },
+      baseContents: { [GRV]: baseGr },
+    });
+    expect(rulesFor(edit(grvMd("TASK-000002")), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("lease: LSE-000933", "lease: LSE-000999")), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("subject: TASK-001001", "subject: TASK-000002")), GRV)).toContain("gate.immutable-metadata");
+    const nonTaskBase = grvMd("TASK-001001", "SPC-x");
+    expect(rulesFor(edit(nonTaskBase.replace("subject: SPC-x", "subject: SPC-y"), nonTaskBase), GRV)).not.toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(nonTaskBase.replace("subject: SPC-x", "subject: TASK-000002"), nonTaskBase), GRV)).toContain("gate.immutable-metadata");
+    expect(rulesFor(edit(grvMd().replace("body", "edited body")), GRV)).not.toContain("gate.immutable-metadata");
+  });
+
+  it("freezes proof-defining PRF fields for non-authors", () => {
+    const PRF = "proofs/registry/PRF-000001.md";
+    const prfBase = "---\nid: PRF-000001\nauthors:\n  - 100\ncreated: 2026-12-10\nstatement_ref: theorem A\nassumptions:\n  - classical\nkernel_type_hash: abc\nsystem: Lean\nmodel_scope: ROM\norigin: original\n---\nbody\n";
+    const edit = (authorId: number, head: string) => lead({
+      pr: { ...base().pr, author_id: authorId, branch: "t/TASK-001001/933", title: "TASK-001001 proof-recheck: replay" },
+      commits: [{ sha: "c".repeat(40), message: "TASK-001001 proof-recheck: replay\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: PRF, status: "modified", bytes: 300 }],
+      contents: { [PRF]: head },
+      baseContents: { [PRF]: prfBase },
+      lease: { status: "active", lease: "LSE-000933", task_kind: "proof-recheck" },
+    });
+    const changedAssumptions = prfBase.replace("  - classical", "  - quantum");
+    expect(rulesFor(edit(999, changedAssumptions), PRF)).toContain("gate.foreign-payout-fields");
+    expect(rulesFor(edit(100, changedAssumptions), PRF)).not.toContain("gate.foreign-payout-fields");
+  });
+
+  it("requires a maintainer or independent approval to modify existing proof source files", () => {
+    const proof = "proofs/lean/review/A.lean";
+    const proofInput = (status: "added" | "modified", approvals: GateInput["approvals"] = []) => lead({
+      pr: { ...base().pr, branch: "t/TASK-001001/933", title: "TASK-001001 proof-new: prove lemma" },
+      commits: [{ sha: "c".repeat(40), message: "TASK-001001 proof-new: prove lemma\n\nbody\n\nAgent: x/y\nTask: TASK-001001\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: proof, status, bytes: 300 }],
+      contents: { [proof]: "theorem t : True := trivial\n" },
+      lease: { status: "active", lease: "LSE-000933", task_kind: "proof-new" },
+      approvals,
+    });
+    expect(rulesFor(proofInput("modified"), proof)).toContain("gate.foreign-proof-edit");
+    expect(rulesFor(proofInput("added"), proof)).not.toContain("gate.foreign-proof-edit");
+    expect(rulesFor(proofInput("modified", [{ user_id: 1, tier: "T3", maintainer: true, involved: false }]), proof)).not.toContain("gate.foreign-proof-edit");
+  });
+
+  it("flags scope_author_maintainer: true on non-maintainer task records with gate.maintainer-flag-only", () => {
+    const task = "tasks/TASK-000200.md";
+    const propose = (head: string, baseContents: Record<string, string> = {}) => lead({
+      pr: { ...base().pr, branch: "p/new-task", title: "proposal: add a task" },
+      commits: [{ sha: "c".repeat(40), message: "proposal: add a task\n\nAgent: x/y\nTask: none\nSigned-off-by: A <a@b>\n" }],
+      files: [{ path: task, status: Object.keys(baseContents).length > 0 ? "modified" : "added", bytes: 500 }],
+      contents: { [task]: `---\nid: TASK-000200\ntype: task\n${head}---\nbody\n` },
+      baseContents,
+      lease: { status: "none" },
+      approvals: [{ user_id: 1, tier: "T3", maintainer: true, involved: false }],
+    });
+    expect(rulesFor(propose("scope_author_maintainer: true\n"), task)).toContain("gate.maintainer-flag-only");
+    const maintainerTask = "---\nid: TASK-000200\ntype: task\nscope_author_maintainer: true\n---\nbody\n";
+    expect(rulesFor(propose("scope_author_maintainer: true\n", { [task]: maintainerTask }), task)).not.toContain("gate.maintainer-flag-only");
+  });
+});
+
+describe("shrincs-gate: hardened finding scope (pins required, RPC allowlist, no prose bypass)", () => {
+  const fnd = (yamlBody: string) => `---\nid: FND-000010\ntype: finding\n${yamlBody}\n---\nDetails.\n`;
+
+  it("rejects pins: [] on any finding PR, rejects disallowed/unpinned RPC, and passes line-pinned SHRINCS RPC", () => {
+    const noPins = evaluateGate(base({
+      contents: { "findings/FND-000010/finding.md": fnd("title: Spec nit\ntargets: [SPC-fxmss]\npins: []") },
+    }), policy);
+    expect(noPins.conclusion).toBe("failure");
+    expect(noPins.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "finding.pin-required" });
+
+    const badRpc = evaluateGate(base({
+      contents: { "findings/FND-000010/finding.md": fnd("title: P2MR RPC issue\ntargets: [IMP-net-node]\npins:\n  - {pin: PIN-R4-net-node, path: src/rpc/wallet.cpp, lines: \"10-20\"}") },
+    }), policy);
+    expect(badRpc.conclusion).toBe("failure");
+    expect(badRpc.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "finding.out-of-scope-rpc" });
+
+    const unlinedRpc = evaluateGate(base({
+      contents: { "findings/FND-000010/finding.md": fnd("title: P2MR witness decode in RPC\ntargets: [IMP-net-node]\npins:\n  - {pin: PIN-R4-net-node, path: src/rpc/blockchain.cpp}") },
+    }), policy);
+    expect(unlinedRpc.conclusion).toBe("failure");
+    expect(unlinedRpc.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "finding.out-of-scope-rpc" });
+
+    const linedRpc = evaluateGate(base({
+      contents: { "findings/FND-000010/finding.md": fnd("title: P2MR witness decode in RPC\ntargets: [IMP-net-node]\npins:\n  - {pin: PIN-R4-net-node, path: src/rpc/blockchain.cpp, lines: \"120-150\"}") },
+    }), policy);
+    expect(linedRpc.conclusion).toBe("success");
+    expect(linedRpc.issues).toEqual([]);
+
+    const proseBypass = evaluateGate(base({
+      contents: { "findings/FND-000010/finding.md": fnd("title: SHRINCS P2MR witness size hits generic wallet spend\ntargets: [IMP-net-node]\npins:\n  - {pin: PIN-R4-net-node, path: src/wallet/spend.cpp, lines: \"10-20\"}") },
+    }), policy);
+    expect(proseBypass.conclusion).toBe("failure");
+    expect(proseBypass.issues).toContainEqual({ path: "findings/FND-000010/finding.md", rule: "finding.out-of-scope-generic-node" });
+  });
+
+  it("SEC-08: fails closed when baseContents is missing a modified record or author/lease verification is unavailable", () => {
+    const modifiedMissingBase = evaluateGate(base({
+      pr: { ...base().pr, branch: "t/TASK-000001/7", title: "TASK-000001 lead-research: edit record" },
+      files: [{ path: "graveyard/GRV-000001.md", status: "modified", bytes: 200 }],
+      contents: { "graveyard/GRV-000001.md": "---\nid: GRV-000001\nauthors: [42]\n---\nbody\n" },
+      baseContents: {},
+      lease: { status: "active", lease: "LSE-000007", task_kind: "lead-research" },
+    }), policy);
+    expect(modifiedMissingBase.conclusion).toBe("failure");
+    expect(modifiedMissingBase.issues).toContainEqual({ path: "graveyard/GRV-000001.md", rule: "gate.base-unreadable" });
+
+    const authorUnverified = evaluateGate(base({
+      author: { tier: "T1", open_prs: 1, maintainer: false, unverified: true },
+    }), policy);
+    expect(authorUnverified.conclusion).toBe("failure");
+    expect(authorUnverified.reasons).toEqual(["author-unverified"]);
+    expect(authorUnverified.close).toBeNull();
+    expect(waitsOnOthers(authorUnverified.reasons)).toBe(true);
+    expect(authorUnverified.labels.add).toContain("hygiene:author-unverified");
   });
 });

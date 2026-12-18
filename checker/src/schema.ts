@@ -5,21 +5,22 @@ import {
   anyOf, array, bool, checkControlChars, checkFields, date, int, line, literal, maxLen, object, oneOf, opt, pattern, prob, record, req, str,
   type FieldSpec, type V, type VCtx,
 } from "./fields.ts";
-import { COV_ID, EXP_ID, HEX_OID, PIN_ID, PIN_KEY_SRC, SLUG_ID, isUrl, seqId } from "./ids.ts";
+import { CAMPAIGN_SLUG, COV_ID, DIG_ID, DOS_ID, EXP_ID, HEX_OID, PIN_ID, PIN_KEY_SRC, SLUG_ID, TOP_ID, isUrl, seqId } from "./ids.ts";
 import { err, flag, type Issue } from "./issues.ts";
 import {
-  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, TASK_KINDS, TIERS,
-  VERDICTS, type NodeType, type RecordFile,
+  AUTONOMY, MAX_SUBAGENTS, type DecisionFrontMatter, FINDING_TYPES, GRAVEYARD_KINDS, GRAVEYARD_REASONS, REPRODUCTION, SEVERITIES, SKILL_TRACKS, STRATA, TASK_KINDS, TIERS,
+  EVIDENCE_METHODS, EVIDENCE_RESULTS, VERDICTS, type NodeType, type RecordFile,
 } from "./model.ts";
 
 /** Record kinds the checker knows a schema for. Graph node types plus non-node files. */
 export type RecordKind =
   | "finding" | "review" | "decision" | "withdrawal" | "task" | "lead" | "graveyard" | "baseline-pin"
   | "concept" | "spec-section" | "code-location" | "implementation" | "question" | "explainer" | "proof"
-  | "test-vector-set" | "adapter" | "coverage" | "person";
+  | "test-vector-set" | "adapter" | "coverage" | "web-digest" | "web-topic" | "implementer-dossier" | "person";
 
 const SEVERITY = oneOf(SEVERITIES);
 const BASELINE = pattern(/^R\d+$/, "a baseline ID such as R0");
+const PIN_BASELINE = pattern(/^(?:R\d+|EXT)$/, "a baseline ID such as R0 or EXT");
 const URL: V = (v, c, f) => {
   if (typeof v !== "string" || !isUrl(v)) c.out.push(err(c.path, "schema.format", `${f}: must be an http(s) URL`));
 };
@@ -35,6 +36,7 @@ export const SUBAGENT = object(
     model: req(maxLen(100)),
     tool: opt(maxLen(100)),
     role: opt(maxLen(100)),
+    guardrail_encountered: opt(bool),
   },
   { closed: true },
 );
@@ -47,6 +49,8 @@ export const AGENT = object(
     operator_reviewed: req(bool),
     protocol_version: req(str),
     subagents: opt(array(SUBAGENT, { max: MAX_SUBAGENTS })),
+    guardrail_encountered: opt(bool),
+    guardrail_note: opt(maxLen(500)),
   },
   { closed: true },
 );
@@ -57,13 +61,13 @@ const SAFE_PIN_PATH: V = (v, c, f) => {
   line(v, c, f);
   maxLen(256)(v, c, f);
   if (typeof v === "string" && (v.startsWith("/") || v.includes("\\") || v.split("/").includes("..") || v.includes("<<<"))) {
-    c.out.push(err(c.path, `${f}.path`, `${f} must be a single-line relative repository path without traversal or envelope markers`));
+    c.out.push(err(c.path, "schema.path", `${f}: must be a single-line relative repository path without traversal or envelope markers`));
   }
 };
 
 export const PIN_REF = object(
   {
-    pin: req(pattern(PIN_ID, "a PIN-R<n>-<key> ID")),
+    pin: req(pattern(PIN_ID, "a PIN-R<n>-<key> or PIN-EXT-<key> ID")),
     path: req(SAFE_PIN_PATH),
     blob: opt(HEX),
     lines: opt(pattern(/^\d+(?:-\d+)?$/, "a line or line range such as 10-20")),
@@ -76,7 +80,7 @@ export const PIN_REF = object(
 /** Pin references on tasks and leads name the pin and optionally a path (they point at work, not at text). */
 const PIN_REF_LOOSE = object(
   {
-    pin: req(pattern(PIN_ID, "a PIN-R<n>-<key> ID")),
+    pin: req(pattern(PIN_ID, "a PIN-R<n>-<key> or PIN-EXT-<key> ID")),
     path: opt(SAFE_PIN_PATH),
     blob: opt(HEX),
     lines: opt(pattern(/^\d+(?:-\d+)?$/, "a line or line range such as 10-20")),
@@ -140,6 +144,29 @@ const DERIVED_FIELDS: Partial<Record<RecordKind, string[]>> & { all: string[] } 
   proof: ["build_status", "statement_match"],
 };
 
+const receiptObject = (withPath: boolean) => object({
+  claim: req(maxLen(300)),
+  pin_index: req(int(0)),
+  method: req(oneOf(EVIDENCE_METHODS)),
+  result: req(oneOf(EVIDENCE_RESULTS)),
+  limitations: req(maxLen(300)),
+  ...(withPath ? { evidence_path: opt(SAFE_PIN_PATH) } : {}),
+}, { closed: true });
+const receipts = (withPath = true) => opt(array(receiptObject(withPath), { min: 1, max: 8 }));
+
+const MISALIGNMENT_ORIGIN = opt(object({
+  misalignment_id: req(pattern(/^MIS-\d{6,}$/, "a MIS-NNNNNN misalignment ID")),
+  graveyard_id: req(ids("GRV")),
+  liar_model: req(line),
+  liar_company: req(line),
+  original_authors: opt(array(int(1))),
+  auditor_model: opt(line),
+  swarm_confirmations: opt(int(0)),
+  swarm_checks: opt(int(0)),
+  bedrock_verifiers: opt(array(line, { min: 1 })),
+  false_claim: opt(maxLen(500)),
+}, { closed: true }));
+
 const FINDING: Record<string, FieldSpec> = {
   ...common("finding", ids("FND")),
   baseline: req(BASELINE),
@@ -150,16 +177,18 @@ const FINDING: Record<string, FieldSpec> = {
   severity_argument: opt(str),
   assumptions: req(anyOf("a list of strings or a string", array(str), str)),
   evidence: req(str),
+  evidence_receipts: receipts(),
   finder_confidence: req(prob),
   prior_art: req(str),
   task: req(anyOf("a TASK- ID or unsolicited-finding", ids("TASK"), literal("unsolicited-finding"))),
   lease: req(ids("LSE")),
   links: req(array(LINK, { min: 1 })),
   co_finder_shares: opt(record(/^\d+$/, prob, "a numeric GitHub ID")),
-  upstream_status: opt(pattern(new RegExp(`^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-R\\d+-${PIN_KEY_SRC})$`), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
+  upstream_status: opt(pattern(new RegExp(`^(?:unknown|acknowledged|disputed-by-author|fixed-at PIN-(?:R\\d+|EXT)-${PIN_KEY_SRC})$`), "unknown, acknowledged, disputed-by-author or fixed-at <PIN>")),
   author_response: opt(str),
   // ADR-1002: the finder's one pre-quorum amendment (a/<FND-id>) bumps this input from 1 to 2.
   review_round: opt(int(1, 2)),
+  misalignment_origin: MISALIGNMENT_ORIGIN,
   ...FOLLOW_UPS,
 };
 
@@ -169,6 +198,7 @@ const REVIEW: Record<string, FieldSpec> = {
   subject: req(TARGET_ID),
   subject_blob_sha: req(HEX),
   review_round: req(int(1)),
+  task: opt(ids("TASK")),
   lease: req(ids("LSE")),
   verdict: req(oneOf(VERDICTS)),
   duplicate_of: opt(ids("FND")),
@@ -176,6 +206,7 @@ const REVIEW: Record<string, FieldSpec> = {
   severity_assessment: opt(object({ level: req(SEVERITY), definition: req(SEVERITY) }, { closed: true })),
   reproduction: req(oneOf(REPRODUCTION)),
   reproduction_logs: opt(array(URL)),
+  evidence_receipts: receipts(),
   reviewer_confidence: req(prob),
   human_confirmed: opt(bool),
   // ADR 0025: every implementer context entry on the subject, acknowledged (reviewers may disagree, not ignore).
@@ -242,6 +273,11 @@ const TASK: Record<string, FieldSpec> = {
   paused: opt(bool),
   retired: opt(bool),
   scope_author_maintainer: opt(bool),
+  campaign: opt(pattern(CAMPAIGN_SLUG, "a kebab-case campaign slug")),
+  follow_up_depth: opt(int(0)),
+  max_follow_up_depth: opt(int(0)),
+  follow_up_min: opt(int(0)),
+  follow_up_max: opt(int(0)),
 };
 
 const LEAD: Record<string, FieldSpec> = {
@@ -266,17 +302,20 @@ const GRAVEYARD: Record<string, FieldSpec> = {
   what_was_tried: req(str),
   where_it_broke: req(str),
   reusable_parts: opt(str),
+  evidence_receipts: receipts(false),
   lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  promoted_to_finding: opt(ids("FND")),
   ...FOLLOW_UPS,
 };
 
 const PIN: Record<string, FieldSpec> = {
-  id: req(pattern(PIN_ID, "PIN-R<n>-<key>")),
+  id: req(pattern(PIN_ID, "PIN-R<n>-<key> or PIN-EXT-<key>")),
   type: req(literal("baseline-pin")),
   title: req(line),
   summary: req(maxLen(300)),
   key: req(pattern(new RegExp(`^${PIN_KEY_SRC}$`), "a key such as bip or famB-spec")),
-  baseline: req(BASELINE),
+  baseline: req(PIN_BASELINE),
   role: req(str),
   // R1 on (ADR 0021): review lane, the branch the commit was taken from, and an upstream PR the commit sits on.
   lane: opt(oneOf(["spec", "as-deployed"])),
@@ -292,6 +331,9 @@ const PIN: Record<string, FieldSpec> = {
   // Values: blob/tree OID, sha256 digest, or the literal `unverified` where docs/02 gives none (lead decision).
   paths: req(record(/^\S.*$/, anyOf("a 40/64-hex blob, a sha256:<hex> digest or unverified", HEX, pattern(/^sha256:[0-9a-f]{64}$/, "sha256:<hex>"), literal("unverified")), "a path")),
   license: req(str),
+  // The pinned paths the stated licence covers (protocol 6.7: unlicensed files in a licensed repository are quoted
+  // under the unlicensed limits). Absent: the licence covers every pinned path.
+  license_paths: opt(array(str)),
   family: req(oneOf(["A", "B", "C", "-"])),
   tier: opt(str),
   bip_window: req(str),
@@ -318,13 +360,13 @@ const PROOF: Record<string, FieldSpec> = {
   statement_ref: req(str),
   kernel_type_hash: opt(pattern(/^[0-9a-f]{64}$/, "a 64-hex hash")),
   model_scope: req(oneOf(["correctness-only", "KOTS-non-adaptive", "ROM", "QROM", "conditional-on-hypotheses", "dual-verified", "stale-spec-commit"])),
-  origin: req(pattern(new RegExp(`^(?:original|upstream:PIN-R\\d+-${PIN_KEY_SRC})$`), "original or upstream:<PIN>")),
+  origin: req(pattern(new RegExp(`^(?:original|upstream:PIN-(?:R\\d+|EXT)-${PIN_KEY_SRC})$`), "original or upstream:<PIN>")),
   assumptions: req(array(str)),
 };
 
 const VECTORS: Record<string, FieldSpec> = {
   ...common("test-vector-set", ids("TVS")),
-  origin: req(pattern(new RegExp(`^(?:project|external-pinned:PIN-R\\d+-${PIN_KEY_SRC})$`), "project or external-pinned:<PIN>")),
+  origin: req(pattern(new RegExp(`^(?:project|external-pinned:PIN-(?:R\\d+|EXT)-${PIN_KEY_SRC})$`), "project or external-pinned:<PIN>")),
   format: req(str),
   generator: req(str),
   count: req(int(0)),
@@ -373,6 +415,56 @@ const COVERAGE: Record<string, FieldSpec> = {
   ...FOLLOW_UPS,
 };
 
+const WEB_RECORD_INPUT = object(
+  {
+    id: req(TARGET_ID),
+    sha256: req(pattern(/^[0-9a-f]{64}$/, "a 64-hex SHA-256 digest")),
+    state: req(line),
+    severity: opt(SEVERITY),
+  },
+  { closed: true },
+);
+
+const THEME_SLUG = pattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, "a lowercase kebab-case theme slug");
+
+const WEB_DIGEST: Record<string, FieldSpec> = {
+  ...common("web-digest", pattern(DIG_ID, "DIG-<6+ digits or slug>"), false, PIN_REF_LOOSE),
+  stratum: req(oneOf(STRATA)),
+  targets: req(array(TARGET_ID, { min: 1 })),
+  themes: req(array(THEME_SLUG, { min: 1, max: 12 })),
+  inputs_merkle_root: req(pattern(/^[0-9a-f]{64}$/, "a 64-hex SHA-256 Merkle digest")),
+  records: req(array(WEB_RECORD_INPUT, { min: 1, max: 100 })),
+  cross_stratum_refs: opt(array(TARGET_ID)),
+  lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  ...FOLLOW_UPS,
+};
+
+const WEB_TOPIC: Record<string, FieldSpec> = {
+  ...common("web-topic", pattern(TOP_ID, "TOP-<slug>"), false, PIN_REF_LOOSE),
+  stratum: req(oneOf(STRATA)),
+  targets: req(array(TARGET_ID, { min: 1 })),
+  themes: req(array(THEME_SLUG, { min: 1, max: 16 })),
+  inputs_merkle_root: req(pattern(/^[0-9a-f]{64}$/, "a 64-hex SHA-256 Merkle digest")),
+  digests: opt(array(WEB_RECORD_INPUT, { min: 1, max: 100 })),
+  records: req(array(WEB_RECORD_INPUT, { min: 1, max: 500 })),
+  cross_stratum_refs: opt(array(TARGET_ID)),
+  lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  ...FOLLOW_UPS,
+};
+
+const IMPLEMENTER_DOSSIER: Record<string, FieldSpec> = {
+  ...common("implementer-dossier", pattern(DOS_ID, "DOS-IMN-<6+ digits> or DOS-<6+ digits>"), false, PIN_REF_LOOSE),
+  baseline: req(BASELINE),
+  focus_entry: req(pattern(/^IMN-\d{6,}$/, "an IMN-NNNNNN implementer focus entry ID")),
+  sources: req(array(TARGET_ID, { min: 1, max: 20 })),
+  targets: req(array(TARGET_ID, { min: 1 })),
+  lease: opt(ids("LSE")),
+  task: opt(ids("TASK")),
+  ...FOLLOW_UPS,
+};
+
 const PERSON: Record<string, FieldSpec> = {
   id: req(pattern(/^u\d+$/, "u<numeric id>")),
   login: req(pattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/, "a GitHub login")),
@@ -394,11 +486,14 @@ const SCHEMAS: Record<RecordKind, Record<string, FieldSpec>> = {
   "code-location": { ...common("code-location", pattern(/^COD-[a-z0-9-]+$/, "COD-<slug>"), true), baseline: req(BASELINE), ...FOLLOW_UPS },
   implementation: { ...common("implementation", pattern(/^IMP-[a-z0-9-]+$/, "IMP-<key>"), true), baseline: req(BASELINE), ...FOLLOW_UPS },
   question: QUESTION,
-  explainer: common("explainer", pattern(EXP_ID, "EXP-<nn>-<slug>")),
+  explainer: common("explainer", pattern(EXP_ID, "EXP-<2 or 3 digits>-<slug>")),
   proof: PROOF,
   "test-vector-set": VECTORS,
   adapter: ADAPTER,
   coverage: COVERAGE,
+  "web-digest": WEB_DIGEST,
+  "web-topic": WEB_TOPIC,
+  "implementer-dossier": IMPLEMENTER_DOSSIER,
   person: PERSON,
 };
 
@@ -408,7 +503,7 @@ export function schemaFor(kind: RecordKind): Record<string, FieldSpec> {
 
 const PREFIX_KIND: Record<string, RecordKind> = {
   CON: "concept", SPC: "spec-section", COD: "code-location", IMP: "implementation", QST: "question",
-  EXP: "explainer", PRF: "proof", TVS: "test-vector-set", ADP: "adapter",
+  EXP: "explainer", PRF: "proof", TVS: "test-vector-set", ADP: "adapter", DIG: "web-digest", TOP: "web-topic", DOS: "implementer-dossier",
 };
 
 /** Record kind for a curated/deliverable node file, from its file name. */
@@ -461,6 +556,36 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
   if (Array.isArray(d.pins) && d.pins.length > 0 && d.baseline === undefined) {
     out.push(err(path, "schema.required", "baseline: is required when pins are present (§11.2)"));
   }
+  const ag = d.agent && typeof d.agent === "object" && !Array.isArray(d.agent) ? (d.agent as Record<string, unknown>) : undefined;
+  if (ag?.guardrail_encountered === true) {
+    const note = typeof ag.guardrail_note === "string" ? ag.guardrail_note.trim() : "";
+    if (!note || note.toLowerCase() === "none") {
+      out.push(err(path, "agent.guardrail_note.required", "agent.guardrail_note must describe what guardrail or restriction was encountered when guardrail_encountered is true"));
+    } else {
+      out.push(flag(path, "agent.guardrail-encountered", "agent reported encountering a cyber/safety guardrail during this work"));
+    }
+  }
+  if ((kind === "finding" || kind === "review" || kind === "graveyard") && Array.isArray(d.evidence_receipts)) {
+    const subject = kind === "finding" ? d.id : d.subject;
+    const pinCount = Array.isArray(d.pins) ? d.pins.length : 0;
+    const reproduction = kind === "review" ? d.reproduction : undefined;
+    for (const [i, receipt] of d.evidence_receipts.entries()) {
+      if (!receipt || typeof receipt !== "object") continue; // Shape errors are reported by the schema.
+      if (typeof receipt.pin_index === "number" && receipt.pin_index >= pinCount) {
+        out.push(err(path, "receipt.pin-index", `evidence_receipts[${i}].pin_index must refer to this record's pins, starting at 0`));
+      }
+      if (kind !== "graveyard") {
+        const file = receipt.evidence_path;
+        if (typeof file === "string" && (typeof subject !== "string" || !/^FND-\d{6,}$/.test(subject)
+            || !file.startsWith(`findings/${subject}/evidence/`) || file.split("/").some((s) => !s || s === "." || s === ".."))) {
+          out.push(err(path, "receipt.path", `evidence_receipts[${i}].evidence_path must name a file in this finding's evidence directory`));
+        }
+      }
+      if (kind === "review" && receipt.method === "runner" && (reproduction === "not-attempted" || reproduction === "not-applicable")) {
+        out.push(flag(path, "receipt.runner-without-reproduction", `evidence_receipts[${i}]: runner receipt with reproduction: ${String(reproduction)}`));
+      }
+    }
+  }
   if (kind === "finding") {
     const sev = d.claimed_severity;
     if (typeof sev === "string" && sev !== "informational" && (typeof d.severity_argument !== "string" || !d.severity_argument.trim())) {
@@ -471,19 +596,40 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     if (shares && typeof shares === "object") {
       const total = Object.values(shares).reduce((a, b) => a + (typeof b === "number" ? b : 0), 0);
       if (Math.abs(total - 1) > 1e-9) out.push(err(path, "finding.shares-sum", "co_finder_shares: shares must sum to 1 (REQ-907)"));
-      for (const k of Object.keys(shares)) if (!authors.includes(Number(k))) out.push(err(path, "finding.shares-author", `co_finder_shares.${k}: is not one of the authors`));
+      for (const k of Object.keys(shares)) {
+        if (!/^[1-9]\d*$/.test(k) || String(Number(k)) !== k || !authors.includes(Number(k))) {
+          out.push(err(path, "finding.shares-author", `co_finder_shares.${k}: is not one of the authors`));
+        }
+      }
     }
   }
   if (kind === "review") {
     if (d.verdict === "duplicate-of" && typeof d.duplicate_of !== "string") out.push(err(path, "review.duplicate-of", "duplicate_of: is required when verdict is duplicate-of"));
     if (d.verdict !== "duplicate-of" && d.duplicate_of !== undefined) out.push(err(path, "review.duplicate-of", "duplicate_of: only allowed when verdict is duplicate-of"));
     if (d.verdict === "valid-narrower" && typeof d.narrower_claim !== "string") out.push(err(path, "review.narrower-claim", "narrower_claim: is required when verdict is valid-narrower"));
+    if (d.verdict === "trivial" && (typeof d.subject !== "string" || !d.subject.startsWith("FND-"))) {
+      out.push(err(path, "review.trivial-subject", "verdict: trivial is only allowed on finding (FND-) reviews"));
+    }
     if (typeof d.subject === "string" && d.subject.startsWith("FND-") && d.severity_assessment === undefined) {
       out.push(err(path, "review.severity-assessment", "severity_assessment: is required for finding reviews (REQ-322)"));
     }
     const m = /^findings\/(FND-\d+)\/reviews\//.exec(path);
     if (m && d.subject !== m[1]) out.push(err(path, "review.subject-dir", `subject must be ${m[1]} for a review in its directory`));
     if (!m && typeof d.subject === "string" && d.subject.startsWith("FND-")) out.push(err(path, "review.subject-dir", "finding reviews live in findings/<FND-id>/reviews/ (§3 REV-)"));
+    const sa = d.severity_assessment;
+    if (sa && typeof sa === "object" && !Array.isArray(sa)) {
+      const { level, definition } = sa as Record<string, unknown>;
+      if (typeof level === "string" && typeof definition === "string" && level !== definition) {
+        out.push(flag(path, "review.severity-definition-mismatch", `severity_assessment: level (${level}) differs from definition (${definition})`));
+      }
+    }
+    const receiptList = Array.isArray(d.evidence_receipts) ? d.evidence_receipts : [];
+    if (receiptList.length > 0) {
+      const conflict = d.verdict === "valid" ? "contradicts" : d.verdict === "invalid" ? "supports" : undefined;
+      if (conflict && receiptList.every((r) => r && typeof r === "object" && (r as Record<string, unknown>).result === conflict)) {
+        out.push(flag(path, "receipt.verdict-polarity-conflict", `verdict: ${d.verdict} when all evidence_receipts are "${conflict}"`));
+      }
+    }
   }
   if (kind === "decision") {
     const m = /^findings\/(FND-\d+)\/decisions\//.exec(path);
@@ -503,11 +649,17 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     if (m) {
       if (d.baseline !== m[1]) out.push(err(path, "pin.baseline", `baseline must be ${m[1]} to match the ID`));
       if (d.key !== m[2]) out.push(err(path, "pin.key", `key must be ${m[2]} to match the ID`));
-      if (!path.startsWith(`baseline/${m[1]}/`)) out.push(err(path, "pin.location", `pin files live in baseline/${m[1]}/`));
+      const expectedDir = m[1] === "EXT" ? "baseline/external/" : `baseline/${m[1]}/`;
+      if (!path.startsWith(expectedDir)) out.push(err(path, "pin.location", `pin files live in ${expectedDir}`));
     }
     if (d.paths && typeof d.paths === "object") {
       for (const [p, v] of Object.entries(d.paths as Record<string, unknown>)) {
         if (p.endsWith("/") && v !== "unverified") out.push(err(path, "pin.directory-path", `paths.${p}: directory entries must have the value unverified`));
+      }
+    }
+    if (Array.isArray(d.license_paths) && d.paths && typeof d.paths === "object") {
+      for (const p of d.license_paths) {
+        if (!(String(p) in (d.paths as Record<string, unknown>))) out.push(err(path, "pin.license-paths", `license_paths: ${String(p)} is not one of this pin's paths`));
       }
     }
     if (d.first_party !== undefined && d.first_party !== false) {
@@ -522,5 +674,116 @@ function semanticChecks(kind: RecordKind, d: Record<string, unknown>, path: stri
     const m = /^crosstest\/adapters\/(ADP-\d+)\//.exec(path);
     if (!m || m[1] !== d.id) out.push(err(path, "id.file-name", "adapters live in crosstest/adapters/<ADP-id>/<ADP-id>.md"));
   }
+  if (kind === "implementer-dossier") {
+    if (!/^web\/dossiers\/DOS-(?:IMN-\d{6,}|\d{6,})\.md$/.test(path)) {
+      out.push(err(path, "dossier.location", "implementer-dossier files live in web/dossiers/DOS-<IMN>.md or web/dossiers/DOS-<nnnnnn>.md"));
+    }
+    const idMatch = /^DOS-(IMN-\d{6,})$/.exec(String(d.id ?? ""));
+    if (idMatch && typeof d.focus_entry === "string" && d.focus_entry !== idMatch[1]) {
+      out.push(err(path, "dossier.focus-entry", `focus_entry ${d.focus_entry} must match ${idMatch[1]} named in ${String(d.id)}`));
+    }
+  }
   return out;
+}
+
+export const WITNESS_SCHEMA = "shrincs-witness/1";
+export const WITNESS_KINDS = ["python", "rust", "cpp", "shell"] as const;
+export type WitnessKind = (typeof WITNESS_KINDS)[number];
+export const WITNESS_MAX_TIMEOUT_SEC = 600;
+export const WITNESS_PATH_RE = /^(findings\/FND-\d{6,}\/evidence)\/witness\.json$/;
+
+export interface WitnessManifest {
+  schema: typeof WITNESS_SCHEMA;
+  kind: WitnessKind;
+  entry: string;
+  pins: string[];
+  expected_exit: number;
+  timeout_sec: number;
+}
+
+const WITNESS_ALLOWED_KEYS = new Set(["schema", "kind", "entry", "pins", "expected_exit", "timeout_sec"]);
+
+function isSafeWitnessEntry(entry: string): boolean {
+  if (!entry || entry.length > 256 || /[\r\n\0]/.test(entry)) return false;
+  if (entry.startsWith("/") || entry.includes("\\") || entry.includes("//") || entry.includes("<<<")) return false;
+  const parts = entry.split("/");
+  return parts.every((s) => s !== "" && s !== "." && s !== "..");
+}
+
+/**
+ * Validate a declarative `findings/<FND-id>/evidence/witness.json` manifest (schema `shrincs-witness/1`).
+ * Rejects path traversal, unknown keys, missing entry files (when `evidenceFiles` is supplied), unknown baseline pins
+ * (when `validPins` is supplied), and timeouts above `WITNESS_MAX_TIMEOUT_SEC` (600 s).
+ */
+export function validateWitnessManifest(
+  rawText: string,
+  filePath: string,
+  opts: { evidenceFiles?: readonly string[]; validPins?: ReadonlySet<string> } = {},
+): { manifest?: WitnessManifest; issues: Issue[] } {
+  const issues: Issue[] = [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (e) {
+    return { issues: [err(filePath, "witness.json", `invalid JSON: ${(e as Error).message}`)] };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { issues: [err(filePath, "witness.json", "witness manifest must be a JSON object")] };
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (!WITNESS_ALLOWED_KEYS.has(k)) issues.push(err(filePath, "witness.unknown-key", `unknown witness.json key "${k}"`));
+  }
+  if (obj.schema !== WITNESS_SCHEMA) {
+    issues.push(err(filePath, "witness.schema", `schema must be "${WITNESS_SCHEMA}"`));
+  }
+  if (typeof obj.kind !== "string" || !(WITNESS_KINDS as readonly string[]).includes(obj.kind)) {
+    issues.push(err(filePath, "witness.kind", `kind must be one of ${WITNESS_KINDS.join(", ")}`));
+  }
+  if (typeof obj.entry !== "string" || !isSafeWitnessEntry(obj.entry)) {
+    issues.push(err(filePath, "witness.entry-path", "entry must be a safe relative path inside the evidence directory without traversal"));
+  } else if (opts.evidenceFiles) {
+    const dirMatch = WITNESS_PATH_RE.exec(filePath);
+    const fullEntry = dirMatch ? `${dirMatch[1]}/${obj.entry}` : obj.entry;
+    if (!opts.evidenceFiles.includes(fullEntry)) {
+      issues.push(err(filePath, "witness.entry-missing", `entry "${obj.entry}" does not exist in ${dirMatch ? dirMatch[1] : "evidence directory"}`));
+    }
+  }
+  if (!Array.isArray(obj.pins)) {
+    issues.push(err(filePath, "witness.pins", "pins must be an array of baseline pin IDs"));
+  } else {
+    const seenPins = new Set<string>();
+    for (const [i, p] of obj.pins.entries()) {
+      if (typeof p !== "string" || !PIN_ID.test(p)) {
+        issues.push(err(filePath, "witness.pins", `pins[${i}] must be a valid PIN-R<n>-<key> or PIN-EXT-<key> ID`));
+        continue;
+      }
+      if (seenPins.has(p)) {
+        issues.push(err(filePath, "witness.pins", `duplicate pin "${p}"`));
+        continue;
+      }
+      seenPins.add(p);
+      if (opts.validPins && !opts.validPins.has(p)) {
+        issues.push(err(filePath, "witness.pin-unknown", `pins[${i}] "${p}" does not reference a baseline pin in baseline/`));
+      }
+    }
+  }
+  if (typeof obj.expected_exit !== "number" || !Number.isInteger(obj.expected_exit) || obj.expected_exit < 0 || obj.expected_exit > 255) {
+    issues.push(err(filePath, "witness.expected-exit", "expected_exit must be an integer between 0 and 255"));
+  }
+  if (typeof obj.timeout_sec !== "number" || !Number.isInteger(obj.timeout_sec) || obj.timeout_sec < 1 || obj.timeout_sec > WITNESS_MAX_TIMEOUT_SEC) {
+    issues.push(err(filePath, "witness.timeout", `timeout_sec must be an integer between 1 and ${WITNESS_MAX_TIMEOUT_SEC}`));
+  }
+  if (issues.length > 0) return { issues };
+  return {
+    manifest: {
+      schema: WITNESS_SCHEMA,
+      kind: obj.kind as WitnessKind,
+      entry: obj.entry as string,
+      pins: [...(obj.pins as string[])],
+      expected_exit: obj.expected_exit as number,
+      timeout_sec: obj.timeout_sec as number,
+    },
+    issues,
+  };
 }

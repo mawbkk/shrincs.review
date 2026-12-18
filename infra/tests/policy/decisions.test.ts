@@ -141,7 +141,7 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     expect(m).not.toBeNull();
     const keys = (m?.[1] ?? "").split("\n").filter((x) => x.includes("=")).map((l) => l.split("=")[0]?.trim() ?? "");
     const REQUIRED = ["API_PORT", "SITE_ORIGIN", "CONTENT_REPO", "PLATFORM_REPO", "AWS_REGION", "HTTPS_PROXY", "NO_PROXY", "BACKUP_BUCKET", "SITE_BUCKET", "SECRET_ARNS", "DB_PATH", "GITHUB_CLIENT_ID"];
-    const OPTIONAL = ["API_BASE", "CONTENT_ROOT", "PROTOCOL_VERSION", "MINISIGN_PUBKEY", "JOB_QUOTA_PER_DAY", "SNAPSHOT_LOCK_DAYS", "AWS_S3_US_EAST_1_REGIONAL_ENDPOINT", "CONTENT_STATE_DIR", "CONTENT_SYNC", "CONTENT_SYNC_INTERVAL_SECONDS", "BROKER_REPORTER_FUNCTION_NAME", "ISSUE_FILER"];
+    const OPTIONAL = ["API_BASE", "CONTENT_ROOT", "PROTOCOL_VERSION", "MINISIGN_PUBKEY", "JOB_QUOTA_PER_DAY", "SNAPSHOT_LOCK_DAYS", "AWS_S3_US_EAST_1_REGIONAL_ENDPOINT", "CONTENT_STATE_DIR", "CONTENT_SYNC", "CONTENT_SYNC_INTERVAL_SECONDS", "CONTENT_SYNC_MIN_GAP_SECONDS", "BROKER_REPORTER_FUNCTION_NAME", "ISSUE_FILER"];
     for (const k of REQUIRED) expect(keys, k).toContain(k);
     for (const k of keys) expect([...REQUIRED, ...OPTIONAL], k).toContain(k);
     // The secret names are never keys (install.sh refuses them); SECRET_ARNS names all four.
@@ -161,6 +161,11 @@ describe("API host: private, no public ingress, reached only through a CloudFron
     expect(p).toMatch(/"s3:PutObject", "s3:PutObjectRetention"\]\s*\n\s*resources\s*=\s*\["\$\{aws_s3_bucket\.backups\.arn\}\/backups\/web-snapshots\/\*"\]/);
     expect(p).toContain("${aws_s3_bucket.site.arn}/data/api-manifest.json");
     expect(p).not.toMatch(/web-snapshots\/\*"\][^}]*DeleteObject/);
+  });
+
+  it("backups: snapshots expire when their Object Lock ends, not before and not never", () => {
+    const lc = block("modules/web-host/main.tf", "aws_s3_bucket_lifecycle_configuration", "backups");
+    expect(lc).toMatch(/prefix = "backups\/web-snapshots\/"\s*\}\s*expiration \{\s*days = var\.snapshot_lock_days\s*\}\s*noncurrent_version_expiration \{\s*noncurrent_days = 1/);
   });
 });
 
@@ -195,8 +200,25 @@ describe("egress proxy allow-lists (03 §2.3 C; ADR 5002)", () => {
     );
     expect(variableDefault("modules/egress-proxy/variables.tf", "apt_domains")).toBe('["ports.ubuntu.com"]');
   });
+  it("merge-train host gets exactly its list (ADR 5098)", () => {
+    expect(lines("modules/egress-proxy/allowlist-train.txt").sort()).toEqual(
+      [
+        "github.com", // git fetch and push of the mirror
+        "api.github.com",
+        "registry.npmjs.org", // bun install from main's lockfile (integrity-checked)
+        "shrincs.review", // implementer context index
+        "staging.shrincs.review",
+        "lambda.us-east-1.amazonaws.com", // broker-train
+        "sqs.us-east-1.amazonaws.com", // train events
+        "ssm.us-east-1.amazonaws.com",
+        "ssmmessages.us-east-1.amazonaws.com",
+        "ec2messages.us-east-1.amazonaws.com",
+        "logs.us-east-1.amazonaws.com",
+      ].sort(),
+    );
+  });
   it("never allows user-content hosts", () => {
-    for (const f of ["allowlist-orchestrator.txt", "allowlist-api.txt"]) {
+    for (const f of ["allowlist-orchestrator.txt", "allowlist-api.txt", "allowlist-train.txt"]) {
       for (const h of lines(`modules/egress-proxy/${f}`)) expect(h).not.toMatch(/raw\.githubusercontent\.com|gist\.github\.com|^\./);
     }
   });
@@ -236,7 +258,7 @@ describe("DNS: nothing at the apex or www unless launch (ADR 5003)", () => {
 
 describe("feature switches default off (first deploy omits them)", () => {
   const v = "envs/prod/variables.tf";
-  for (const n of ["enable_runner_fleet", "enable_orchestrator", "enable_github"]) {
+  for (const n of ["enable_runner_fleet", "enable_orchestrator", "enable_github", "enable_merge_train"]) {
     it(`${n} defaults to false`, () => expect(variableDefault(v, n)).toBe("false"));
   }
   it("optional modules use count", () => {
@@ -244,6 +266,7 @@ describe("feature switches default off (first deploy omits them)", () => {
     expect(m).toMatch(/module\s+"runner_fleet"\s*\{\s*count\s*=\s*var\.enable_runner_fleet \? 1 : 0/);
     expect(m).toMatch(/module\s+"orchestrator"\s*\{\s*count\s*=\s*var\.enable_orchestrator \? 1 : 0/);
     expect(m).toMatch(/module\s+"github"\s*\{\s*count\s*=\s*var\.enable_github \? 1 : 0/);
+    expect(m).toMatch(/module\s+"merge_train"\s*\{\s*count\s*=\s*var\.enable_merge_train \? 1 : 0/);
   });
 });
 
@@ -283,6 +306,7 @@ describe("Lambdas (shared contract)", () => {
   it("brokers: one per caller, single-caller resource policy, the shared env names", () => {
     const b = code("modules/github-app-broker/main.tf");
     for (const c of ["hygiene", "dispatcher", "collector", "merge", "reconciler", "sweeper", "webhost", "deployer", "reporter", "orchestrator"]) expect(b).toMatch(new RegExp(`\\n\\s+${c}\\s+= \\{ enabled`));
+    expect(b).not.toMatch(/\n\s+pulls\s+= \{/);
     expect(b).not.toMatch(/\n\s+backup\s+= \{/);
     for (const e of ["BROKER_SCOPE", "BROKER_APP", "KMS_KEY_ID", "GITHUB_APP_ID", "GITHUB_INSTALLATION_ID", "CONTENT_REPO"]) expect(b).toContain(e);
     expect(b).toMatch(/dispatcher\s+= \{[^\n]*permissions = \{ contents = "read" \}/);
@@ -299,6 +323,8 @@ describe("Lambdas (shared contract)", () => {
     expect(code("envs/prod/main.tf")).toMatch(/api_extra_domains = \["lambda\.\$\{var\.region\}\.amazonaws\.com"\]/);
     const w = code("modules/web-host/main.tf");
     expect(w).toMatch(/sid\s+= "BrokerReporter"\s+actions\s+= \["lambda:InvokeFunction"\]\s+resources = \[local\.broker_reporter_arn\]/);
+    expect(w).not.toMatch(/BrokerPulls|BROKER_PULLS_FUNCTION_NAME/);
+    expect(b).not.toMatch(/\bpulls\s*=/);
     expect(w).toMatch(/BROKER_REPORTER_FUNCTION_NAME\s+= var\.broker_reporter_function_name/);
   });
   it("sweeper is in the base deploy (github-app-broker), hourly, with its own broker", () => {

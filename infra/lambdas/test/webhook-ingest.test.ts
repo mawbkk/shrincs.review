@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import { ingest, signGithub, signInternal, verifyGithubSignature, type NormalizedEvent, type Route } from "../webhook-ingest/core.ts";
+import { ingest, normalize, signGithub, signInternal, verifyGithubSignature, type NormalizedEvent, type Route } from "../webhook-ingest/core.ts";
 import { makeHandler } from "../webhook-ingest/handler.ts";
 
 const secret = `test-${Math.random()}`;
@@ -50,6 +50,25 @@ describe("webhook-ingest", () => {
     const { d } = deps();
     const r = await ingest({ headers: {}, body: "x".repeat(1024 * 1024 + 1) }, d);
     expect(r.status).toBe(413);
+  });
+
+  it("normalizes an issues event and fans it out to hygiene only", async () => {
+    const { d, sent } = deps();
+    const r = await ingest(req("issues", {
+      action: "opened",
+      repository: { full_name: "shrincsnet/shrincs.review", default_branch: "main" },
+      sender: { id: 7, login: "alice" },
+      issue: {
+        number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: [{ name: "kind:platform" }],
+        user: { id: 7, login: "alice", type: "User" },
+      },
+    }, "d-issue-1"), d);
+    expect(r.routes).toEqual(["hygiene"]);
+    expect(sent[0]!.route).toBe("hygiene");
+    expect(sent[0]!.ev).toMatchObject({
+      kind: "issues.opened",
+      issue: { number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: ["kind:platform"], author_id: 7, author_login: "alice", author_type: "User" },
+    });
   });
 
   it("normalizes and fans out a PR event, deduplicating deliveries", async () => {
@@ -128,5 +147,80 @@ describe("webhook-ingest", () => {
     const out = await h({ headers: { "X-GitHub-Event": "pull_request", "X-GitHub-Delivery": "d-77", "X-Hub-Signature-256": r.headers["x-hub-signature-256"] }, body: Buffer.from(r.body).toString("base64"), isBase64Encoded: true });
     expect(out.statusCode).toBe(202);
     expect(out.body).not.toContain("FND-000001");
+  });
+
+  it("attributes allowlisted broker-bot fork PR webhooks to head.repo.owner while rejecting third-party bots and preserving same-repo bot authors (SEC-31)", () => {
+    const forkPayload = {
+      action: "opened",
+      repository: { full_name: "shrincs-review/shrincs.review", default_branch: "main" },
+      sender: { id: 999, login: "shrincs-review-bot[bot]" },
+      pull_request: {
+        number: 50,
+        title: "FND-000050 sec: x",
+        state: "open",
+        merged: false,
+        user: { id: 999, login: "shrincs-review-bot[bot]", type: "Bot" },
+        head: {
+          sha: "b".repeat(40),
+          ref: "t/TASK-000001/1/FND-000050",
+          repo: { full_name: "alice/shrincs.review", owner: { id: 7, login: "alice" } },
+        },
+        base: { ref: "main" },
+      },
+    };
+    const forkBot = normalize("pull_request", "d-bot-fork", forkPayload, { prBrokerBotUserIds: new Set([999]) });
+    expect(forkBot.pr?.author_id).toBe(7);
+    expect(forkBot.pr?.author_login).toBe("alice");
+
+    // Non-allowlisted bot fails closed to pr.user rather than inheriting fork owner identity.
+    const unallowlisted = normalize("pull_request", "d-bot-untrusted", forkPayload, { prBrokerBotUserIds: new Set([12345]) });
+    expect(unallowlisted.pr?.author_id).toBe(999);
+    expect(unallowlisted.pr?.author_login).toBe("shrincs-review-bot[bot]");
+
+    const sameRepoBot = normalize("pull_request", "d-bot-same", {
+      action: "opened",
+      repository: { full_name: "shrincs-review/shrincs.review", default_branch: "main" },
+      sender: { id: 888, login: "shrincs-review-orchestrator[bot]" },
+      pull_request: {
+        number: 51,
+        title: "orchestrator sched: proposal",
+        state: "open",
+        merged: false,
+        user: { id: 888, login: "shrincs-review-orchestrator[bot]", type: "Bot" },
+        head: {
+          sha: "c".repeat(40),
+          ref: "orchestrator/sched/1",
+          repo: { full_name: "shrincs-review/shrincs.review", owner: { id: 1, login: "shrincs-review" } },
+        },
+        base: { ref: "main" },
+      },
+    }, { prBrokerBotUserIds: new Set([999, 888]) });
+    expect(sameRepoBot.pr?.author_id).toBe(888);
+    expect(sameRepoBot.pr?.author_login).toBe("shrincs-review-orchestrator[bot]");
+    expect(sameRepoBot.pr).not.toHaveProperty("updated_at");
+  });
+
+  it("rejects valid JSON payloads that are not non-null plain objects with 400 bad-request (SEC-31)", async () => {
+    for (const body of ["null", "[]", "123", '"hello"', "true"]) {
+      const { d, store, sent } = deps();
+      const headers = {
+        "x-github-event": "pull_request",
+        "x-github-delivery": "d-non-obj",
+        "x-hub-signature-256": signGithub(secret, body),
+      };
+      expect(await ingest({ headers, body }, d)).toEqual({ status: 400, outcome: "bad-request" });
+      expect(store.size).toBe(0);
+      expect(sent).toEqual([]);
+    }
+  });
+
+  it("carries the PR's updated_at so the dispatcher can order pushes", () => {
+    const ev = normalize("pull_request", "d-sync", {
+      action: "synchronize",
+      repository: { full_name: "shrincsnet/shrincs.review" },
+      sender: { id: 7, login: "alice" },
+      pull_request: { number: 52, state: "open", user: { id: 7, login: "alice" }, head: { sha: "d".repeat(40) }, base: { ref: "main" }, updated_at: "2026-12-10T11:05:00Z" },
+    });
+    expect(ev.pr?.updated_at).toBe("2026-12-10T11:05:00Z");
   });
 });

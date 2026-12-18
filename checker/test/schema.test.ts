@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { activeException, validateGovernance } from "../src/governance.ts";
 import { isValidId, typeOfId } from "../src/ids.ts";
-import { validateRecord, type RecordKind } from "../src/schema.ts";
+import { validateRecord, validateWitnessManifest, type RecordKind } from "../src/schema.ts";
 import { COMMIT, SHA, agent, common, conRec, decisionRec, findingData, pinRec, rec, reviewRec, spcRec } from "./fixtures.ts";
 
 const rules = (kind: RecordKind, path: string, data: unknown) =>
@@ -14,12 +14,17 @@ describe("ID formats (01 §3)", () => {
     expect(isValidId("CON-wots-chain")).toBe(true);
     expect(isValidId("PIN-R0-bip-impl")).toBe(true);
     expect(isValidId("EXP-01-intro")).toBe(true);
+    expect(isValidId("EXP-003-intro")).toBe(true);
+    expect(isValidId("EXP-999-intro")).toBe(true);
   });
   it("rejects short numbers, uppercase slugs and bad pins", () => {
     expect(isValidId("FND-123")).toBe(false);
     expect(isValidId("CON-Wots")).toBe(false);
     expect(isValidId("PIN-0-bip")).toBe(false);
     expect(isValidId("EXP-intro")).toBe(false);
+    expect(isValidId("EXP-1-intro")).toBe(false);
+    expect(isValidId("EXP-0003-intro")).toBe(false);
+    expect(isValidId("EXP-003-Intro")).toBe(false);
     expect(typeOfId("XYZ-1")).toBeUndefined();
   });
 });
@@ -75,6 +80,15 @@ describe("common front matter (§11.2)", () => {
     delete d.pins;
     expect(rules("spec-section", "graph/spec/SPC-a.md", d)).toContain("schema.required");
     expect(rules("concept", "graph/concepts/CON-a.md", { ...conRec("a").data, pins: [{ pin: "PIN-R0-bip", path: "x" }] })).toContain("schema.required");
+  });
+
+  it("reports an unsafe pin path under the stable rule code schema.path (issue 44239)", () => {
+    for (const path of ["../x.md", "/etc/x", "a\\b", "a<<<b"]) {
+      const issues = validateRecord("concept", rec("graph/concepts/CON-a.md", { ...conRec("a").data, baseline: "R0", pins: [{ pin: "PIN-R0-bip", path }] }));
+      const bad = issues.filter((i) => i.level === "error" && i.message.includes("relative repository path"));
+      expect(bad.map((i) => i.rule), path).toEqual(["schema.path"]);
+      expect(bad[0]!.message).toMatch(/^pins\[0\]\.path: must be/);
+    }
   });
 });
 
@@ -132,6 +146,23 @@ describe("review schema", () => {
   it("requires a full hex subject_blob_sha", () => {
     const r = reviewRec("FND-000001", 2, "valid");
     expect(rules("review", r.path, { ...r.data, subject_blob_sha: "abc" })).toContain("schema.format");
+  });
+  it("accepts optional task TASK-ID without unknown-field flag (#37537)", () => {
+    const r = reviewRec("FND-000001", 2, "valid");
+    expect(validateRecord("review", rec(r.path, { ...r.data, task: "TASK-000042" }))).toEqual([]);
+    expect(rules("review", r.path, { ...r.data, task: "FND-000001" })).toContain("schema.format");
+  });
+  it("accepts verdict: trivial on finding reviews and rejects it on non-finding object reviews", () => {
+    const fndRev = reviewRec("FND-000001", 2, "trivial", "informational");
+    expect(rules("review", fndRev.path, fndRev.data)).toEqual([]);
+
+    const objRev = {
+      ...fndRev.data,
+      subject: "CON-example",
+      severity_assessment: undefined,
+    };
+    expect(rules("review", "reviews/REV-000001.md", objRev)).toContain("review.trivial-subject");
+    expect(rules("review", "reviews/REV-000002.md", { ...objRev, subject: "GRV-000001" })).toContain("review.trivial-subject");
   });
 });
 
@@ -244,6 +275,7 @@ describe("deliverable nodes", () => {
     expect(rules("adapter", "crosstest/adapters/ADP-000001/ADP-000001.md", adp)).toEqual([]);
     expect(rules("adapter", "crosstest/adapters/ADP-000002/ADP-000001.md", adp)).toContain("id.file-name");
     expect(rules("explainer", "explainer/modules/EXP-01-intro.md", common("EXP-01-intro", "explainer"))).toEqual([]);
+    expect(rules("explainer", "explainer/modules/EXP-003-intro.md", common("EXP-003-intro", "explainer"))).toEqual([]);
     const qst = { ...common("QST-000001", "question"), discussion_url: "https://github.com/o/r/discussions/1", asker: 5 };
     expect(rules("question", "graph/questions/QST-000001.md", qst)).toEqual([]);
     const cov = { id: "COV-LSE-000001", task: "TASK-000001", lease: "LSE-000001", targets: ["SPC-a"], authors: [1], created: "2026-12-01" };
@@ -269,6 +301,12 @@ describe("governance yaml", () => {
       conflicts: [{ relationship: "author", source: "paper", date: "2026-12-01" }],
     } as never);
     expect(bad.map((i) => i.rule).sort()).toEqual(["governance.conflict-party", "schema.range"]);
+  });
+  it("a conflicts entry with a login needs the account's numeric id (a login can be renamed)", () => {
+    const entry = { login: "someone", relationship: "author", source: "paper", date: "2026-12-01" };
+    const rules = (conflicts: unknown[]) => validateGovernance({ maintainers: [], badges: [], exceptions: [], conflicts } as never).map((i) => i.rule);
+    expect(rules([entry])).toEqual(["governance.conflict-login-without-id"]);
+    expect(rules([{ ...entry, id: 7 }])).toEqual([]);
   });
 });
 
@@ -309,6 +347,9 @@ describe("lead decisions on pins and governance (integration)", () => {
     const p = pinRec();
     expect(rules("baseline-pin", p.path, { ...p.data, paths: { "SHRINCS.md": "unverified", "tests/": "unverified" } })).toEqual([]);
     expect(rules("baseline-pin", p.path, { ...p.data, paths: { "tests/": "a".repeat(40) } })).toContain("pin.directory-path");
+    // license_paths may name only the pin's own paths.
+    expect(rules("baseline-pin", p.path, { ...p.data, license_paths: ["SHRINCS.md"] })).not.toContain("pin.license-paths");
+    expect(rules("baseline-pin", p.path, { ...p.data, license_paths: ["other.md"] })).toContain("pin.license-paths");
   });
   it("allows unverified: true on maintainers and badges", () => {
     expect(
@@ -319,5 +360,47 @@ describe("lead decisions on pins and governance (integration)", () => {
         conflicts: [],
       }),
     ).toEqual([]);
+  });
+});
+
+describe("witness.json manifest validation (shrincs-witness/1)", () => {
+  const path = "findings/FND-000123/evidence/witness.json";
+  const validManifest = {
+    schema: "shrincs-witness/1",
+    kind: "python",
+    entry: "repro.py",
+    pins: ["PIN-R4-libshrincs"],
+    expected_exit: 0,
+    timeout_sec: 120,
+  };
+  const validPins = new Set(["PIN-R4-libshrincs", "PIN-R4-bip"]);
+  const evidenceFiles = ["findings/FND-000123/evidence/witness.json", "findings/FND-000123/evidence/repro.py"];
+
+  it("accepts a valid shrincs-witness/1 manifest for all supported kinds", () => {
+    for (const kind of ["python", "rust", "cpp", "shell"] as const) {
+      const res = validateWitnessManifest(JSON.stringify({ ...validManifest, kind }), path, { evidenceFiles, validPins });
+      expect(res.issues).toEqual([]);
+      expect(res.manifest?.kind).toBe(kind);
+    }
+  });
+
+  it("rejects path traversal, missing entries, unknown pins, timeout > 600, and unknown keys", () => {
+    const trav = validateWitnessManifest(JSON.stringify({ ...validManifest, entry: "../finding.md" }), path, { evidenceFiles, validPins });
+    expect(trav.issues.map((i) => i.rule)).toContain("witness.entry-path");
+
+    const missing = validateWitnessManifest(JSON.stringify({ ...validManifest, entry: "missing.py" }), path, { evidenceFiles, validPins });
+    expect(missing.issues.map((i) => i.rule)).toContain("witness.entry-missing");
+
+    const badPin = validateWitnessManifest(JSON.stringify({ ...validManifest, pins: ["PIN-R4-nonexistent"] }), path, { evidenceFiles, validPins });
+    expect(badPin.issues.map((i) => i.rule)).toContain("witness.pin-unknown");
+
+    const slow = validateWitnessManifest(JSON.stringify({ ...validManifest, timeout_sec: 601 }), path, { evidenceFiles, validPins });
+    expect(slow.issues.map((i) => i.rule)).toContain("witness.timeout");
+
+    const extra = validateWitnessManifest(JSON.stringify({ ...validManifest, shell_cmd: "rm -rf /" }), path, { evidenceFiles, validPins });
+    expect(extra.issues.map((i) => i.rule)).toContain("witness.unknown-key");
+
+    const badExit = validateWitnessManifest(JSON.stringify({ ...validManifest, expected_exit: 300 }), path, { evidenceFiles, validPins });
+    expect(badExit.issues.map((i) => i.rule)).toContain("witness.expected-exit");
   });
 });

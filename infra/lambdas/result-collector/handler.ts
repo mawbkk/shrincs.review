@@ -9,9 +9,20 @@
 // reach the checks port (GitHub) and never write to the public artifacts bucket.
 import * as Effect from "effect/Effect";
 import { checkName, jobByInstance, INSTANCE_ID_RE, type JobRecord, type JobState } from "../dispatcher/jobs.ts";
-import type { CollectorDeps, UpdateCheckRunParams } from "./ports.ts";
+import type { CollectorDeps, ExecutionAttestedPayload, UpdateCheckRunParams } from "./ports.ts";
 import { decompress, parseManifest, readTar, ResultError } from "./result.ts";
 import { sanitizeLog, wrapLog } from "./sanitize.ts";
+
+export const ATTESTATION_LOG_EXCERPT_MAX_BYTES = 4096;
+
+/** Truncate UTF-8 text to at most `maxBytes` bytes without splitting a multi-byte character. */
+export function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
+  return buf.subarray(0, end).toString("utf8");
+}
 
 export const REASONS = [
   "superseded", "input-too-large", "staging-failed", "timeout", "terminated-without-result", "cap-exceeded",
@@ -27,6 +38,9 @@ export type CollectorEvent =
   | S3Event
   | { type: "job-started"; instance_id: string }
   | { instance_id: string; outcome: "timed_out" | "failure" | "cancelled"; reason?: string };
+
+/** The collector Lambda's timeout (infra/modules/runner-fleet, 120 s): no invocation holds a claim longer. */
+const WINNER_MAX_RUN_MS = 120_000;
 
 type Conclusion = "success" | "failure" | "timed_out" | "cancelled";
 
@@ -58,7 +72,14 @@ function iso(d: Date): string {
 
 type CollectorStage =
   | "lookup-job" | "reuse-check" | "open-check" | "store-check" | "reread-job" | "close-late-check"
-  | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check";
+  | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check"
+  | "mark-check-completed" | "emit-attestation" | "mark-attestation-sent";
+
+/** Outcome of the single-collection guard. A duplicate carries the row as read before the failed claim. */
+type Claim =
+  | { outcome: "unknown-instance" }
+  | { outcome: "claimed"; job: JobRecord }
+  | { outcome: "duplicate"; job: JobRecord };
 
 export class Collector {
   constructor(private readonly d: CollectorDeps) {}
@@ -130,27 +151,137 @@ export class Collector {
     };
   }
 
+  /**
+   * Record the conclusion, then complete the check run. A failure before the conclusion is recorded releases the
+   * claim (so a redelivery or the reaper can collect again); a failure after it keeps the claim, and a redelivery
+   * finishes the check run instead (`duplicate`).
+   */
   private readonly settle = Effect.fnUntraced(function* (
-    this: Collector, job: JobRecord, conclusion: Conclusion, fields: Partial<JobRecord>,
+    this: Collector, job: JobRecord, claimedIn: JobState, conclusion: Conclusion, fields: Partial<JobRecord>,
   ) {
-    yield* this.collectorIO("settle-job", () => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion }));
-    if (job.test) return; // test rows never touch GitHub
-    const p = this.completion({ ...job, ...fields, conclusion }, conclusion);
-    const id = job.check_run_id;
-    if (id !== undefined) yield* this.collectorIO("complete-check", () => this.d.checks.updateCheckRun(id, p));
+    yield* this.releaseOnFailure(job, claimedIn, this.collectorIO("settle-job", () => this.d.jobs.updateItem(job.job_id, { ...fields, conclusion })));
+    return yield* this.completeCheck({ ...job, ...fields, conclusion }, conclusion);
+  });
+
+  private readonly completeCheck = Effect.fnUntraced(function* (this: Collector, job: JobRecord, conclusion: Conclusion) {
+    if (job.test) return undefined as number | undefined; // test rows never touch GitHub
+    const p = this.completion(job, conclusion);
+    let id = job.check_run_id;
+    if (id !== undefined) yield* this.collectorIO("complete-check", () => this.d.checks.updateCheckRun(id!, p));
     else {
       const created = yield* this.collectorIO("create-completed-check", () => this.d.checks.createCheckRun({ name: checkName(job.job_type), head_sha: job.head_sha, external_id: job.job_id, ...p }));
+      id = created.id;
       yield* this.collectorIO("store-check", () => this.d.jobs.updateItem(job.job_id, { check_run_id: created.id }, { attribute_not_exists: ["check_run_id"] }));
     }
+    yield* this.collectorIO("mark-check-completed", () => this.d.jobs.updateItem(job.job_id, { check_completed_at: iso(this.d.now()) }, { attribute_not_exists: ["check_completed_at"] }));
+    return id;
   });
+
+  private buildAttestationPayload(
+    job: JobRecord,
+    opts: {
+      status: ExecutionAttestedPayload["status"];
+      exitCode: number;
+      durationS: number;
+      toolchainDigest?: string;
+      logExcerpt: string;
+      checkRunId?: number;
+      logUrl?: string;
+      at: string;
+    },
+  ): ExecutionAttestedPayload | undefined {
+    if (job.test) return undefined;
+    // SEC-07 (T-12): Never trust VM-authored manifest `object_id` / `content_hash` or fall back to `job.head_sha`.
+    // Emit `execution.attested` only when the dispatcher recorded both subject ID and content hash in DynamoDB.
+    const object = job.object_id;
+    const contentHash = job.content_hash;
+    if (!object || !contentHash) return undefined;
+    const deliveryKey = `exec-${job.job_id}`;
+    const checkRunId = opts.checkRunId ?? job.check_run_id;
+    const checkUrl = checkRunId !== undefined
+      ? `https://github.com/${this.d.config.repo}/runs/${checkRunId}`
+      : (opts.logUrl ?? "");
+    return {
+      type: "execution.attested",
+      delivery_key: deliveryKey,
+      object,
+      content_hash: contentHash,
+      job_type: job.job_type,
+      status: opts.status,
+      exit_code: opts.exitCode,
+      duration_s: opts.durationS,
+      toolchain_digest: opts.toolchainDigest ?? null,
+      log_excerpt: truncateUtf8Bytes(opts.logExcerpt, ATTESTATION_LOG_EXCERPT_MAX_BYTES),
+      check_url: checkUrl,
+      at: opts.at,
+    };
+  }
+
+  private readonly emitAttestation = Effect.fnUntraced(function* (
+    this: Collector,
+    job: JobRecord,
+    payload: ExecutionAttestedPayload | undefined,
+    checkRunId?: number,
+  ) {
+    if (job.test || !this.d.api || !payload) return false;
+    const resolvedCheckId = checkRunId ?? job.check_run_id;
+    const finalPayload: ExecutionAttestedPayload = resolvedCheckId !== undefined
+      ? { ...payload, check_url: `https://github.com/${this.d.config.repo}/runs/${resolvedCheckId}` }
+      : payload;
+    yield* this.collectorIO("emit-attestation", () => this.d.api!.postEvent(finalPayload, finalPayload.delivery_key));
+    yield* this.collectorIO("mark-attestation-sent", () => this.d.jobs.updateItem(
+      job.job_id,
+      { attestation_sent_at: iso(this.d.now()) },
+      { attribute_not_exists: ["attestation_sent_at"] },
+    ));
+    return true;
+  });
+
+  /**
+   * Clear this collector's claim when `self` fails, unless the conclusion was already recorded (a write that failed
+   * after it landed). A failed release takes precedence over the original error.
+   */
+  private releaseOnFailure<A, E>(job: JobRecord, claimedIn: JobState, self: Effect.Effect<A, E>) {
+    return self.pipe(Effect.tapError(() => this.collectorIO("release-claim", () =>
+      this.d.jobs.updateItem(job.job_id, { collected_at: undefined }, { state_in: [claimedIn], attribute_not_exists: ["conclusion"] }))));
+  }
 
   /** Single-collection guard: the first of (result, reaper, dispatcher) to claim the row wins. */
   private readonly claim = Effect.fnUntraced(function* (this: Collector, instanceId: string, state: JobState) {
     const job = yield* this.collectorIO("lookup-job", () => jobByInstance(this.d.jobs, instanceId));
-    if (!job) return "unknown-instance";
+    if (!job) {
+      const unknown: Claim = { outcome: "unknown-instance" };
+      return unknown;
+    }
     const claimed = yield* this.collectorIO("claim-job", () => this.d.jobs.updateItem(job.job_id, { collected_at: iso(this.d.now()) },
       { state_in: [state], attribute_not_exists: ["collected_at"] }));
-    return claimed ? job : "duplicate";
+    const claim: Claim = claimed ? { outcome: "claimed", job } : { outcome: "duplicate", job };
+    return claim;
+  });
+
+  /**
+   * A delivery that lost the claim. If the winner recorded a conclusion but its check-run update or attestation
+   * delivery never completed (it failed and the event was redelivered), finish the remaining side effects now:
+   * the PATCH carries the same recorded fields and the attestation POST is idempotent by delivery_key. Without a
+   * check run ID, completing the check waits until the claim is older than the collector's own timeout so a winner
+   * still running cannot get a duplicate check run.
+   */
+  private readonly duplicate = Effect.fnUntraced(function* (this: Collector, job: JobRecord) {
+    if (job.test || !job.collected_at || job.conclusion === undefined) return "duplicate";
+    let checkRunId = job.check_run_id;
+    let checkCompleted = false;
+    if (job.check_completed_at === undefined) {
+      if (job.check_run_id === undefined && this.d.now().getTime() - Date.parse(job.collected_at) < WINNER_MAX_RUN_MS) return "duplicate";
+      checkRunId = yield* this.completeCheck(job, job.conclusion as Conclusion);
+      checkCompleted = true;
+    }
+    let attestationSent = false;
+    if (this.d.api && job.attestation && job.attestation_sent_at === undefined) {
+      attestationSent = yield* this.emitAttestation(job, job.attestation, checkRunId);
+    }
+    if (checkCompleted) return "duplicate:check-completed";
+    if (attestationSent) return "duplicate:attestation-sent";
+    return "duplicate";
   });
 
   closeWithout(instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined): Promise<string> {
@@ -160,13 +291,28 @@ export class Collector {
   private readonly closeWithoutResult = Effect.fnUntraced(function* (
     this: Collector, instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined,
   ) {
-    const job = yield* this.claim(instanceId, outcome === "cancelled" ? "CANCELLED" : "RUNNING");
-    if (typeof job === "string") return job;
-    yield* this.settle(job, outcome, {
+    const claimedIn: JobState = outcome === "cancelled" ? "CANCELLED" : "RUNNING";
+    const claim = yield* this.claim(instanceId, claimedIn);
+    if (claim.outcome === "unknown-instance") return claim.outcome;
+    if (claim.outcome === "duplicate") return yield* this.duplicate(claim.job);
+    const job = claim.job;
+    const finishedAt = job.finished_at ?? iso(this.d.now());
+    const attestation = outcome === "timed_out"
+      ? this.buildAttestationPayload(job, {
+        status: "timeout",
+        exitCode: -1,
+        durationS: job.started_at ? Math.max(0, Math.round((Date.parse(finishedAt) - Date.parse(job.started_at)) / 1000)) : 0,
+        logExcerpt: "",
+        at: finishedAt,
+      })
+      : undefined;
+    const checkRunId = yield* this.settle(job, claimedIn, outcome, {
       state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
       reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
-      finished_at: job.finished_at ?? iso(this.d.now()),
+      finished_at: finishedAt,
+      ...(attestation ? { attestation } : {}),
     });
+    yield* this.emitAttestation(job, attestation, checkRunId);
     return `${outcome}:${job.job_id}`;
   });
 
@@ -199,8 +345,10 @@ export class Collector {
     const m = KEY_RE.exec(key);
     if (bucket !== this.d.config.resultsBucket || !m || m[1] !== this.d.config.runnerRoleId) return "ignored:key";
     const instanceId = m[2]!;
-    const job = yield* this.claim(instanceId, "RUNNING");
-    if (typeof job === "string") return job;
+    const claim = yield* this.claim(instanceId, "RUNNING");
+    if (claim.outcome === "unknown-instance") return claim.outcome;
+    if (claim.outcome === "duplicate") return yield* this.duplicate(claim.job);
+    const job = claim.job;
     const { manifest, logBytes, invalid } = yield* this.readResult(bucket, key, size, instanceId, job).pipe(
       Effect.catchIf((error): error is ResultError => error instanceof ResultError, (error) =>
         Effect.succeed({ manifest: undefined, logBytes: undefined, invalid: `result-${error.code}` })),
@@ -211,23 +359,38 @@ export class Collector {
     );
     const now = iso(this.d.now());
     let log_url: string | undefined;
+    let sanitizedLogText = "";
     if (manifest && !job.test) {
       const { text, truncated } = sanitizeLog(logBytes ?? new Uint8Array(), this.d.config.logMaxBytes);
+      sanitizedLogText = text;
       const logKey = `logs/${job.job_id}/${instanceId}.txt`;
-      yield* this.collectorIO("publish-log", () => this.d.s3.putObject({
+      yield* this.releaseOnFailure(job, "RUNNING", this.collectorIO("publish-log", () => this.d.s3.putObject({
         Bucket: this.d.config.artifactsBucket, Key: logKey, Body: wrapLog(text, { job_id: job.job_id, job_type: job.job_type, pr: job.pr, head_sha: job.head_sha, repo: this.d.config.repo }, truncated),
         ContentType: "text/plain; charset=utf-8", CacheControl: "public, max-age=300", ContentDisposition: "inline",
-      }));
+      })));
       log_url = `${this.d.config.artifactsBaseUrl}/${logKey}`;
     }
     const conclusion: Conclusion = manifest?.status === "passed" ? "success" : "failure";
     const state: JobState = manifest && manifest.status !== "error" ? "DONE" : "FAILED";
     const result = manifest ? { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } : job.result;
-    yield* this.settle(job, conclusion, {
+    const attestation = manifest
+      ? this.buildAttestationPayload(job, {
+        status: manifest.status,
+        exitCode: manifest.exit_code,
+        durationS: manifest.duration_s,
+        toolchainDigest: manifest.toolchain_digest,
+        logExcerpt: sanitizedLogText,
+        logUrl: log_url,
+        at: now,
+      })
+      : undefined;
+    const checkRunId = yield* this.settle(job, "RUNNING", conclusion, {
       state, finished_at: now, ...(result ? { result } : {}),
       ...(invalid ? { reason: invalid } : {}),
       ...(log_url ? { log_url } : {}),
+      ...(attestation ? { attestation } : {}),
     });
+    yield* this.emitAttestation(job, attestation, checkRunId);
     return `${invalid ?? "collected"}:${job.job_id}`;
   });
 }

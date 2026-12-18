@@ -10,12 +10,15 @@
 import { createHash } from "node:crypto";
 import { TransformStream } from "node:stream/web";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import { hashRecordMarkdown } from "../../../checker/src/auto-review.ts";
+import { validateWitnessManifest } from "../../../checker/src/schema.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import {
-  BOOT_GRACE_MIN, HOLD_MAX_SECONDS, JOB_TYPES, MAX_EVIDENCE_DIRS, SELFTESTS, TEST_EVIDENCE_DIRS, TEST_PR, TEST_SCENARIOS, TEST_SHA, evidenceDirs, instanceKey, jobHoursUsed, jobId,
-  jobTypesFor, latestKey, runningCount, sourcesOf, utcDay, type JobRecord, type Market, type Selftest, type TestScenario, type TestSpec,
+  BOOT_GRACE_MIN, HOLD_MAX_SECONDS, JOB_TYPES, MAX_EVIDENCE_DIRS, SELFTESTS, TEST_EVIDENCE_DIRS, TEST_PR, TEST_SCENARIOS, TEST_SHA, evidenceDirs, inferObjectId, instanceKey, jobHoursUsed, jobId,
+  jobTypesFor, latestKey, recordPathForObject, runningCount, sourcesOf, utcDay, type JobRecord, type Market, type Selftest, type TestScenario, type TestSpec, type WitnessJobMeta,
 } from "./jobs.ts";
-import type { DispatcherDeps, RunInstancesRequest } from "./ports.ts";
+import type { CompareFile, DispatcherDeps, RunInstancesRequest } from "./ports.ts";
 
 /** CONTRACT §2 test message (after validation). */
 export interface TestMessage {
@@ -45,8 +48,14 @@ export interface SqsEvent {
 
 const JOB_EVENTS = new Set(["pull_request.opened", "pull_request.synchronize", "pull_request.reopened"]);
 const SHA_RE = /^[0-9a-f]{40}$/;
+const TVS_OBJECT_RE = /^TVS-[0-9]{1,9}$/;
 const CAPACITY_ERRORS = new Set(["InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "MaxSpotInstanceCountExceeded", "InsufficientCapacity", "UnfulfillableCapacity"]);
 const TTL_DAYS = 30;
+/**
+ * How long a CANCELLED row whose terminate or collector call failed is retried by later messages: the jobs queue's
+ * redelivery window (visibility timeout 1800 s x maxReceiveCount 3, infra/modules/runner-fleet) plus slack.
+ */
+export const CANCEL_RETRY_WINDOW_MS = 2 * 3600_000;
 
 const TEST_ID_RE = /^p4-[a-z0-9-]{1,48}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -118,10 +127,26 @@ export function parseMessage(body: string): DispatchMessage | undefined {
   return undefined;
 }
 
-/** A PR event the dispatcher acts on: opened/synchronize/reopened, open, with a well-formed head SHA. */
-export function jobWorthy(ev: NormalizedEvent): ev is NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> } {
-  return JOB_EVENTS.has(ev.kind) && !!ev.pr && ev.pr.state === "open" && SHA_RE.test(ev.pr.head_sha) && Number.isInteger(ev.pr.number) && ev.pr.number > 0
-    && Number.isInteger(ev.pr.author_id) && ev.pr.author_id > 0;
+/** A PR event the dispatcher acts on: opened/synchronize/reopened, open, matching repo/baseRef, with a well-formed head SHA. */
+export function jobWorthy(
+  ev: NormalizedEvent,
+  opts?: { baseRef?: string; contentRepo?: string },
+): ev is NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> } {
+  if (
+    !JOB_EVENTS.has(ev.kind) ||
+    !ev.pr ||
+    ev.pr.state !== "open" ||
+    !SHA_RE.test(ev.pr.head_sha) ||
+    !Number.isInteger(ev.pr.number) ||
+    ev.pr.number <= 0 ||
+    !Number.isInteger(ev.pr.author_id) ||
+    ev.pr.author_id <= 0
+  ) {
+    return false;
+  }
+  if (opts?.baseRef && ev.pr.base_ref !== opts.baseRef) return false;
+  if (opts?.contentRepo && ev.repo !== opts.contentRepo) return false;
+  return true;
 }
 
 /**
@@ -147,6 +172,15 @@ function named(name: string, msg: string): Error {
   return e;
 }
 
+/** Compute the exact `hashRecord` SHA-256 for a subject record's markdown text (matching API auto-review). */
+export function computeJobRecordHash(recordPath: string, rawMarkdown: string): string | undefined {
+  try {
+    return hashRecordMarkdown(recordPath, rawMarkdown);
+  } catch {
+    return undefined;
+  }
+}
+
 /** CONTRACT §3 `job.json`. `instance_id` is the bare instance ID; the host agent refuses unknown keys. */
 export function jobFile(job: JobRecord, instanceId: string, evidence: readonly string[]): string {
   return JSON.stringify({
@@ -156,6 +190,9 @@ export function jobFile(job: JobRecord, instanceId: string, evidence: readonly s
     job_type: job.job_type,
     timeout_minutes: JOB_TYPES[job.job_type]?.timeout_min ?? 90,
     evidence_dirs: [...evidence],
+    ...(job.object_id ? { object_id: job.object_id } : {}),
+    ...(job.content_hash ? { content_hash: job.content_hash } : {}),
+    ...(job.witness ? { witness: job.witness } : {}),
     test: job.test ? { scenario: job.test.scenario, selftest: [...job.test.selftest], hold_seconds: job.test.hold_seconds } : null,
   });
 }
@@ -205,11 +242,19 @@ export class Dispatcher {
     if (msg.type === "requeue") return [yield* this.requeue(msg.job_id, msg.deferrals ?? 0)];
     if (mode !== "live") return ["quarantine:ignored"];
     const ev = msg.event;
-    if (!jobWorthy(ev)) return ["ignored"];
+    if (!jobWorthy(ev, { baseRef: this.d.config.baseRef, contentRepo: this.d.config.contentRepo })) return ["ignored"];
     if (msg.type === "event") {
       // Debounce (03 §2.3 B, 2 minutes): remember the newest head and look again when the window has passed.
+      // A late delivery (reconciler redelivery, SQS retry) of an older push must not move `latest` back: it would
+      // supersede the newer head and then cancel its jobs. The marker only advances by the PR's `updated_at`.
+      // Read-then-put is race-free here because the dispatcher runs with reserved concurrency 1 (header).
+      const updatedAt = ev.pr.updated_at;
+      const prev = updatedAt === undefined ? undefined : yield* dispatchCall(() => this.d.jobs.getItem(latestKey(ev.pr.number)));
+      if (prev && prev.kind === "latest" && prev.head_sha !== ev.pr.head_sha && isOlderPush(updatedAt, prev.updated_at)) return ["superseded"];
       const now = this.d.now();
-      yield* dispatchCall(() => this.d.jobs.putItem({ kind: "latest", job_id: latestKey(ev.pr.number), head_sha: ev.pr.head_sha, at: iso(now), expires_at: ttl(now) }));
+      yield* dispatchCall(() => this.d.jobs.putItem({
+        kind: "latest", job_id: latestKey(ev.pr.number), head_sha: ev.pr.head_sha, at: iso(now), expires_at: ttl(now), ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
+      }));
       yield* dispatchCall(() => this.d.sqs.sendMessage({ MessageBody: JSON.stringify({ type: "debounced", event: ev, deferrals: 0 }), DelaySeconds: Math.min(900, this.d.config.debounceSeconds) }));
       return ["debouncing"];
     }
@@ -218,8 +263,16 @@ export class Dispatcher {
     const out: Outcome[] = [];
     const cancelled = yield* this.cancelObsoleteJobs(ev.pr.number, ev.pr.head_sha);
     if (cancelled.length) out.push(`cancelled:${cancelled.join(",")}`);
+    // SEC-06 / T-10: verify the PR is still open (and targets baseRef at this head) before diffing or consuming quota.
+    if (this.d.github.getPr) {
+      const livePr = yield* dispatchCall(() => this.d.github.getPr!(ev.pr.number));
+      if (!livePr || livePr.state !== "open") return [...out, "pr-not-open"];
+      if (livePr.base_ref !== undefined && this.d.config.baseRef && livePr.base_ref !== this.d.config.baseRef) return [...out, "ignored"];
+      if (livePr.head_sha !== undefined && livePr.head_sha !== ev.pr.head_sha) return [...out, "superseded"];
+    }
     const { files } = yield* dispatchCall(() => this.d.github.compareCommits(this.d.config.baseRef, ev.pr.head_sha));
-    const touched = files.filter((f) => f.status !== "removed").map((f) => f.filename);
+    const nonRemoved = files.filter((f) => f.status !== "removed");
+    const touched = nonRemoved.map((f) => f.filename);
     const types = jobTypesFor(touched, this.d.config.enabledJobTypes);
     if (types.length === 0) return [...out, "no-job"];
     const evidence = evidenceDirs(touched);
@@ -228,7 +281,7 @@ export class Dispatcher {
       if (t === "harness-untrusted" && evidence.length === 0) out.push(`no-evidence:${t}`);
       // More than the contract allows: fail the job visibly instead of running a subset (no VM, no quota).
       else if (t === "harness-untrusted" && evidence.length > MAX_EVIDENCE_DIRS) out.push(yield* this.refuse(ev, t, "too-many-evidence-dirs", evidence.length));
-      else out.push(yield* this.dispatchOne(ev, t, msg.deferrals, t === "harness-untrusted" ? evidence : []));
+      else out.push(yield* this.dispatchOne(ev, t, msg.deferrals, t === "harness-untrusted" ? evidence : [], nonRemoved));
     }
     return out;
   });
@@ -240,16 +293,26 @@ export class Dispatcher {
 
   private readonly cancelObsoleteJobs = Effect.fnUntraced({ self: this }, function* (pr: number, headSha: string) {
     const jobs = yield* dispatchCall(() => this.d.jobs.scanJobs());
+    const now = this.d.now();
     // Test rows (pr 0) are never obsolete: real PR numbers are >= 1, and the explicit guard keeps it that way.
-    const old = jobs.filter((j) => !j.test && j.pr === pr && j.head_sha !== headSha && (j.state === "QUEUED" || j.state === "RUNNING"));
+    // A recent CANCELLED row with a VM and no collected result is a cancellation whose terminate or collector call
+    // failed before this message was redelivered: both calls are repeated (terminate is idempotent, the collector
+    // claims once). Only inside the jobs queue's retry window: an older row is left to the reaper's orphan sweep, so
+    // it can never block a later push. The state is written first because the collector only closes a CANCELLED row.
+    const retryable = (j: JobRecord) => j.state === "CANCELLED" && j.instance_id !== undefined && j.collected_at === undefined
+      && j.finished_at !== undefined && now.getTime() - Date.parse(j.finished_at) < CANCEL_RETRY_WINDOW_MS;
+    const old = jobs.filter((j) => !j.test && j.pr === pr && j.head_sha !== headSha && (j.state === "QUEUED" || j.state === "RUNNING" || retryable(j)));
     const done: string[] = [];
     for (const j of old) {
-      const ok = yield* dispatchCall(() => this.d.jobs.updateItem(j.job_id, { state: "CANCELLED", reason: "superseded", finished_at: iso(this.d.now()) }, { state_in: sourcesOf("CANCELLED") }));
-      if (!ok) continue;
+      if (j.state !== "CANCELLED") {
+        const ok = yield* dispatchCall(() => this.d.jobs.updateItem(j.job_id, { state: "CANCELLED", reason: "superseded", finished_at: iso(now) }, { state_in: sourcesOf("CANCELLED") }));
+        if (!ok) continue;
+      }
       done.push(j.job_id);
       const instanceId = j.instance_id;
       if (instanceId) {
-        yield* dispatchCall(() => this.d.ec2.terminateInstances([instanceId]));
+        // An instance EC2 no longer knows (gone about an hour after termination) is terminated.
+        yield* dispatchCall(() => this.d.ec2.terminateInstances([instanceId])).pipe(Effect.catchIf(isInstanceNotFound, () => Effect.void));
         yield* dispatchCall(() => this.d.lambda.invokeCollector({ instance_id: instanceId, outcome: "cancelled", reason: "superseded" }));
       }
     }
@@ -275,7 +338,13 @@ export class Dispatcher {
     return `deferred:${reason}`;
   });
 
-  private readonly dispatchOne = Effect.fnUntraced({ self: this }, function* (ev: NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> }, jobType: string, deferrals: number, evidence: string[]) {
+  private readonly dispatchOne = Effect.fnUntraced({ self: this }, function* (
+    ev: NormalizedEvent & { pr: NonNullable<NormalizedEvent["pr"]> },
+    jobType: string,
+    deferrals: number,
+    evidence: string[],
+    touchedFiles: readonly CompareFile[] = [],
+  ) {
     const pr = ev.pr;
     const id = jobId(pr.number, jobType, pr.head_sha);
     const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
@@ -286,10 +355,45 @@ export class Dispatcher {
     // idempotent by job_id, so a retry after a crash does not consume twice. Unreachable → throw → SQS retry.
     const q = yield* dispatchCall(() => this.d.api.consumeQuota({ job_id: id, person: pr.author_id, job_type: jobType, pr: pr.number, head_sha: pr.head_sha }));
     if (!q.allowed) return `not-eligible:${q.reason}`;
+    const touchedPaths = touchedFiles.map((f) => f.filename);
+    const objectId = inferObjectId(jobType, touchedPaths);
+    let witness: WitnessJobMeta | undefined;
+    if (jobType === "harness-untrusted" && this.d.github.getFileText) {
+      const witnessPath = evidence.map((d) => `${d}/witness.json`).find((p) => touchedPaths.includes(p));
+      if (witnessPath) {
+        const text = yield* dispatchCall(() => this.d.github.getFileText!(witnessPath, pr.head_sha)).pipe(
+          Effect.catch(() => Effect.succeed(undefined)),
+        );
+        if (typeof text === "string") {
+          const parsed = validateWitnessManifest(text, witnessPath);
+          if (parsed.manifest) {
+            witness = parsed.manifest;
+          }
+        }
+      }
+    }
+    const recordPath = objectId ? recordPathForObject(objectId) : undefined;
+    // A TVS crosstest attestation binds to the record digest only when the PR also touches the record markdown.
+    // A vectors-only PR keeps `object_id` so the harness targets that TVS directory, but emits no record
+    // `content_hash`, so it cannot collide with an unchanged main record's designation digest.
+    const vectorsWithoutRecord = jobType === "crosstest" && objectId !== undefined && TVS_OBJECT_RE.test(objectId)
+      && recordPath !== undefined && !touchedPaths.includes(recordPath);
+    let contentHash: string | undefined;
+    if (!vectorsWithoutRecord && recordPath && this.d.github.getFileText) {
+      const recordText = yield* dispatchCall(() => this.d.github.getFileText!(recordPath, pr.head_sha)).pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      if (typeof recordText === "string") {
+        contentHash = computeJobRecordHash(recordPath, recordText);
+      }
+    }
     const now = this.d.now();
     const job: JobRecord = existing && existing.kind === "job" ? existing : {
       kind: "job", job_id: id, pr: pr.number, head_sha: pr.head_sha, job_type: jobType, author_id: pr.author_id,
       market: "spot", attempt: 1, state: "QUEUED", created_at: iso(now), expires_at: ttl(now), evidence_dirs: evidence,
+      ...(objectId ? { object_id: objectId } : {}),
+      ...(contentHash ? { content_hash: contentHash } : {}),
+      ...(witness ? { witness } : {}),
     };
     if (!existing) yield* dispatchCall(() => this.d.jobs.putItem(job, { ifAbsent: true }));
     return yield* this.launch(job, "spot");
@@ -367,6 +471,12 @@ export class Dispatcher {
     if (!parent.test) {
       const latest = yield* dispatchCall(() => this.d.jobs.getItem(latestKey(parent.pr)));
       if (latest && latest.kind === "latest" && latest.head_sha !== parent.head_sha) return "superseded";
+      if (this.d.github.getPr) {
+        const livePr = yield* dispatchCall(() => this.d.github.getPr!(parent.pr));
+        if (!livePr || livePr.state !== "open") return "pr-not-open";
+        if (livePr.base_ref !== undefined && this.d.config.baseRef && livePr.base_ref !== this.d.config.baseRef) return "ignored";
+        if (livePr.head_sha !== undefined && livePr.head_sha !== parent.head_sha) return "superseded";
+      }
     }
     const id = parent.test ? `${parent.job_id}-a2` : jobId(parent.pr, parent.job_type, parent.head_sha, 2);
     const existing = yield* dispatchCall(() => this.d.jobs.getItem(id));
@@ -379,6 +489,9 @@ export class Dispatcher {
       market: "on-demand", attempt: 2, parent_job_id: parent.job_id, state: "QUEUED", created_at: iso(now), expires_at: ttl(now),
       ...(parent.check_run_id !== undefined ? { check_run_id: parent.check_run_id } : {}),
       ...(parent.evidence_dirs ? { evidence_dirs: parent.evidence_dirs } : {}),
+      ...(parent.object_id ? { object_id: parent.object_id } : {}),
+      ...(parent.content_hash ? { content_hash: parent.content_hash } : {}),
+      ...(parent.witness ? { witness: parent.witness } : {}),
       ...(parent.test ? { test: parent.test } : {}),
     };
     if (!existing) yield* dispatchCall(() => this.d.jobs.putItem(job, { ifAbsent: true }));
@@ -439,13 +552,38 @@ export class Dispatcher {
         onSuccess: () => Effect.succeed(`launched:${job.job_id}`),
         onFailure: (reason) => Effect.gen(function* () {
           d.log("dispatcher: staging failed", { job_id: job.job_id, reason });
-          yield* terminate;
-          yield* dispatchCall(() => d.lambda.invokeCollector({ instance_id: instanceId, outcome: "failure", reason }));
+          // Both run even if the other fails: a redelivery finds the row RUNNING and returns `exists`, so neither is
+          // retried here. A live VM is left to the reaper's orphan sweep, an unclosed row to its no-result rule.
+          const [terminated, reported] = yield* Effect.all([
+            terminate,
+            dispatchCall(() => d.lambda.invokeCollector({ instance_id: instanceId, outcome: "failure", reason })),
+          ], { mode: "result" });
+          const failed = Result.isFailure(terminated) ? terminated : Result.isFailure(reported) ? reported : undefined;
+          if (failed) {
+            d.log("dispatcher: staging compensation failed", { job_id: job.job_id, terminate: Result.isSuccess(terminated), collector: Result.isSuccess(reported) });
+            return yield* Effect.fail(failed.failure);
+          }
           return `failed:${reason}`;
         }),
       }));
     });
   }
+}
+
+/** EC2 `InvalidInstanceID.NotFound`: the instance is gone (the EC2 adapter passes the SDK error through). */
+function isInstanceNotFound(error: unknown): boolean {
+  const e = error as { name?: unknown; Code?: unknown } | null;
+  return typeof e === "object" && e !== null && (e.name === "InvalidInstanceID.NotFound" || e.Code === "InvalidInstanceID.NotFound");
+}
+
+/**
+ * Whether a push whose PR `updated_at` is `at` is strictly older than the recorded `latest`. Unknown or unparseable
+ * times (events and markers from before the field existed) never block: the marker then advances as it always did.
+ */
+export function isOlderPush(at: string | undefined, latestAt: string | undefined): boolean {
+  const a = at === undefined ? Number.NaN : Date.parse(at);
+  const b = latestAt === undefined ? Number.NaN : Date.parse(latestAt);
+  return !Number.isNaN(a) && !Number.isNaN(b) && a < b;
 }
 
 /** Keep port errors intact for Spot capacity checks and per-record SQS logging. */

@@ -2,6 +2,11 @@ variable "name_prefix" {
   type = string
 }
 
+variable "region" {
+  type    = string
+  default = "us-east-1"
+}
+
 variable "vpc_id" {
   type = string
 }
@@ -31,7 +36,19 @@ variable "api_client_cidr" {
 }
 
 variable "orchestrator_client_cidr" {
-  description = "Orchestrator subnet. Gets exactly allowlist-orchestrator.txt (03 §2.3 C). null = no orchestrator source."
+  description = "Orchestrator subnet. Null removes the orchestrator source."
+  type        = string
+  default     = null
+}
+
+variable "orchestrator_sessions" {
+  description = "Allow the orchestrator subnet to reach the fixed HTTPS session server."
+  type        = bool
+  default     = false
+}
+
+variable "train_client_cidr" {
+  description = "Merge-train subnet (ADR 5098). Gets exactly allowlist-train.txt over CONNECT plus plain-HTTP GET/HEAD to apt_domains. null = no train source."
   type        = string
   default     = null
 }

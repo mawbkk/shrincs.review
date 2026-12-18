@@ -2,8 +2,9 @@ import { ReadableStream } from "node:stream/web";
 import { describe, expect, it } from "vitest";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import { createHash } from "node:crypto";
-import { Dispatcher, jobFile, limitBytes, makeHandler, parseMessage, parseTestMessage, verifySha256, type DispatchMessage } from "../dispatcher/handler.ts";
-import { canTransition, evidenceDirs, jobHoursUsed, jobId, jobTypesFor, runningCount, sourcesOf, vmMayBeAlive, type JobRecord, type TestSpec } from "../dispatcher/jobs.ts";
+import { hashRecordMarkdown } from "../../../checker/src/auto-review.ts";
+import { Dispatcher, jobFile, jobWorthy, limitBytes, makeHandler, parseMessage, parseTestMessage, verifySha256, type DispatchMessage } from "../dispatcher/handler.ts";
+import { ACTIVE_JOB_TYPES, JOB_TYPES, canTransition, evidenceDirs, inferObjectId, jobHoursUsed, jobId, jobTypesFor, recordPathForObject, runningCount, sourcesOf, vmMayBeAlive, type JobRecord, type TestSpec } from "../dispatcher/jobs.ts";
 import { REQUIRED_ENV, configFromEnv } from "../dispatcher/main.ts";
 import type { CompareFile, DispatcherDeps, QuotaConsumeRequest, RunInstancesRequest } from "../dispatcher/ports.ts";
 import { Clock, FakeJobsTable } from "./dispatcher-fakes.ts";
@@ -150,7 +151,16 @@ describe("dispatcher", () => {
     // job.json is the ready marker: written after the input, with the touched evidence dirs (CONTRACT §3).
     expect(calls.order).toEqual([`jobs/${ROLE}:${iid}/input.tar.gz`, `jobs/${ROLE}:${iid}/job.json`]);
     expect(calls.terminated).toEqual([]);
-    expect(JSON.parse(calls.text[0]!.Body)).toEqual({ schema: "shrincs-job-1", job_id: id, instance_id: iid, job_type: "harness-untrusted", timeout_minutes: 15, evidence_dirs: ["findings/FND-000010/evidence"], test: null });
+    expect(JSON.parse(calls.text[0]!.Body)).toEqual({
+      schema: "shrincs-job-1",
+      job_id: id,
+      instance_id: iid,
+      job_type: "harness-untrusted",
+      timeout_minutes: 15,
+      evidence_dirs: ["findings/FND-000010/evidence"],
+      object_id: "FND-000010",
+      test: null,
+    });
     expect(run.TagSpecifications[0]!.Tags.map((t) => t.Key)).not.toContain("shrincs:test");
     expect(calls.collector).toEqual([{ type: "job-started", instance_id: iid }]);
     const j = jobs.job(id);
@@ -206,6 +216,67 @@ describe("dispatcher", () => {
     expect(calls.collector).toHaveLength(1);
     expect(calls.quota).toHaveLength(1);
     expect(calls.run).toHaveLength(1);
+  });
+
+  it("repeats a cancellation's terminate and collector call on redelivery after they failed", async () => {
+    const { d, calls, deps, jobs } = setup();
+    await d.handle(await arrive(d, calls, prEvent()));
+    const next = await arrive(d, calls, prEvent(SHA2));
+    const old = jobId(7, "harness-untrusted", SHA1);
+    const terminate = deps.ec2.terminateInstances;
+    deps.ec2.terminateInstances = async () => { throw new Error("termination unavailable"); };
+    await expect(d.handle(next)).rejects.toThrow("termination unavailable");
+    expect(jobs.job(old).state).toBe("CANCELLED");
+    deps.ec2.terminateInstances = terminate;
+    const out = await d.handle(next);
+    expect(out[0]).toBe(`cancelled:${old}`);
+    expect(calls.terminated).toEqual(["i-00000000000000001"]);
+    expect(calls.collector).toContainEqual({ instance_id: "i-00000000000000001", outcome: "cancelled", reason: "superseded" });
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA2)).state).toBe("RUNNING");
+    // Once the collector has closed the row, a further push does not touch it again.
+    await jobs.updateItem(old, { collected_at: "2026-12-10T12:00:00Z" });
+    expect(await d.cancelObsolete(7, "c".repeat(40))).toEqual([jobId(7, "harness-untrusted", SHA2)]);
+    expect(calls.terminated).toEqual(["i-00000000000000001", "i-00000000000000002"]);
+  });
+
+  it("an old CANCELLED row whose VM EC2 no longer knows never blocks a new push", async () => {
+    const { d, calls, deps, jobs, clock } = setup();
+    await d.handle(await arrive(d, calls, prEvent(SHA1)));
+    const first = jobId(7, "harness-untrusted", SHA1);
+    // A cancellation whose collector call never landed (left before this fix, or after its retries ran out).
+    await jobs.updateItem(first, { state: "CANCELLED", reason: "superseded", finished_at: clock.now().toISOString() });
+    const notFound = Object.assign(new Error("The instance ID does not exist"), { name: "InvalidInstanceID.NotFound" });
+    deps.ec2.terminateInstances = async () => { throw notFound; };
+    // Inside the retry window, terminate reporting NotFound counts as terminated and the collector is asked again.
+    clock.advance(30 * 60_000);
+    expect(await d.handle(await arrive(d, calls, prEvent(SHA2)))).toEqual([`cancelled:${first}`, `launched:${jobId(7, "harness-untrusted", SHA2)}`]);
+    expect(calls.collector).toContainEqual({ instance_id: "i-00000000000000001", outcome: "cancelled", reason: "superseded" });
+    // Past the window the row is no longer retried at all.
+    clock.advance(3 * 3600_000);
+    await jobs.updateItem(jobId(7, "harness-untrusted", SHA2), { collected_at: clock.now().toISOString(), state: "DONE" });
+    deps.ec2.terminateInstances = async () => { throw new Error("must not be called"); };
+    const invoked = calls.collector.length;
+    expect(await d.handle(await arrive(d, calls, prEvent("c".repeat(40))))).toEqual([`launched:${jobId(7, "harness-untrusted", "c".repeat(40))}`]);
+    expect(calls.collector.slice(invoked)).toEqual([{ type: "job-started", instance_id: "i-00000000000000003" }]);
+  });
+
+  it("a late delivery of an older push does not move latest back or cancel the newer head's jobs", async () => {
+    const { d, calls, jobs } = setup();
+    const at = (sha: string, updated_at: string) => ({ ...prEvent(sha), pr: { ...prEvent(sha).pr!, updated_at } });
+    const a = at(SHA1, "2026-12-10T11:00:00Z");
+    const b = at(SHA2, "2026-12-10T11:05:00Z");
+    expect(await d.handle(await arrive(d, calls, b))).toEqual([`launched:${jobId(7, "harness-untrusted", SHA2)}`]);
+    // A's delivery is redelivered (reconciler) after B was handled.
+    expect(await d.handle({ type: "event", event: a })).toEqual(["superseded"]);
+    expect(await jobs.getItem("latest#7")).toMatchObject({ head_sha: SHA2, updated_at: "2026-12-10T11:05:00Z" });
+    expect(await d.handle({ type: "debounced", event: a, deferrals: 0 })).toEqual(["superseded"]);
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA2)).state).toBe("RUNNING");
+    expect(calls.terminated).toEqual([]);
+    // A newer push still advances, and events without updated_at keep the old behaviour.
+    expect(await d.handle({ type: "event", event: at(SHA1, "2026-12-10T11:10:00Z") })).toEqual(["debouncing"]);
+    expect(await jobs.getItem("latest#7")).toMatchObject({ head_sha: SHA1 });
+    expect(await d.handle({ type: "event", event: prEvent(SHA2) })).toEqual(["debouncing"]);
+    expect(await jobs.getItem("latest#7")).toMatchObject({ head_sha: SHA2 });
   });
 
   it("runs nothing when no touched path needs a job", async () => {
@@ -324,7 +395,38 @@ describe("dispatcher", () => {
     expect(await makeHandler(deps)({ Records })).toEqual({ batchItemFailures: [{ itemIdentifier: "7" }] });
     expect(calls.terminated).toEqual(["i-00000000000000001"]);
     expect(calls.text.map((r) => r.Key)).toEqual([`jobs/${ROLE}:i-00000000000000002/job.json`]);
-    expect(calls.collector.map((p) => p.type)).toEqual(["job-started", "job-started"]);
+    // The failure report still reaches the collector although termination failed (the reaper sweeps the VM).
+    expect(calls.collector).toEqual([
+      { type: "job-started", instance_id: "i-00000000000000001" },
+      { instance_id: "i-00000000000000001", outcome: "failure", reason: "staging-failed" },
+      { type: "job-started", instance_id: "i-00000000000000002" },
+    ]);
+  });
+
+  it("reports a staging failure to the collector even when termination fails, then fails the message", async () => {
+    const { d, calls, deps, jobs } = setup();
+    deps.s3.putObjectText = async () => { throw new Error("marker unavailable"); };
+    const failure = new Error("termination unavailable");
+    deps.ec2.terminateInstances = async () => { throw failure; };
+    const m = await arrive(d, calls, prEvent());
+    await expect(d.handle(m)).rejects.toBe(failure);
+    expect(calls.collector.at(-1)).toEqual({ instance_id: "i-00000000000000001", outcome: "failure", reason: "staging-failed" });
+    expect(calls.logs).toContain("dispatcher: staging compensation failed");
+    // The redelivery cannot compensate again (the row is RUNNING); the collector call above is what closes it.
+    expect(jobs.job(jobId(7, "harness-untrusted", SHA1)).state).toBe("RUNNING");
+    expect(await d.handle(m)).toEqual([`exists:${jobId(7, "harness-untrusted", SHA1)}`]);
+  });
+
+  it("terminates the VM even when the staging failure report fails, then fails the message", async () => {
+    const { d, calls, deps } = setup();
+    deps.s3.putObjectText = async () => { throw new Error("marker unavailable"); };
+    const failure = new Error("invoke unavailable");
+    deps.lambda.invokeCollector = async (p) => {
+      if (p.outcome) throw failure;
+      calls.collector.push(p);
+    };
+    await expect(d.handle(await arrive(d, calls, prEvent()))).rejects.toBe(failure);
+    expect(calls.terminated).toEqual(["i-00000000000000001"]);
   });
 
   it("terminates the VM and reports failure when the tarball exceeds the cap (T-11)", async () => {
@@ -683,5 +785,168 @@ describe("job.json and evidence dirs", () => {
     for await (const c of src().pipeThrough(verifySha256(FIX_SHA))) n += c.byteLength;
     expect(n).toBe(FIXTURE.byteLength);
     await expect((async () => { for await (const _ of src().pipeThrough(verifySha256("0".repeat(64)))) void _; })()).rejects.toThrow(/mismatch/);
+  });
+
+  it("promotes crosstest, lean-build, and rocq-build to active phases, hashes exact record markdown, and never falls back to unrelated findings for proof builds", async () => {
+    expect(JOB_TYPES.crosstest?.phase).toBe("ACTIVE");
+    expect(JOB_TYPES["lean-build"]?.phase).toBe("ACTIVE");
+    expect(JOB_TYPES["rocq-build"]?.phase).toBe("ACTIVE");
+    expect(ACTIVE_JOB_TYPES).toEqual(["harness-untrusted", "crosstest", "lean-build", "rocq-build"]);
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("lean-build", ["proofs/registry/PRF-000007.md", "proofs/lean/review/A.lean"])).toBe("PRF-000007");
+    // Security: proof builds must NOT fall back to an unrelated finding in the same PR.
+    expect(inferObjectId("lean-build", ["findings/FND-000042/finding.md", "proofs/lean/review/A.lean"])).toBeUndefined();
+    expect(inferObjectId("rocq-build", ["findings/FND-000042/finding.md", "proofs/rocq/A.v"])).toBeUndefined();
+    expect(recordPathForObject("FND-000010")).toBe("findings/FND-000010/finding.md");
+    expect(recordPathForObject("TVS-000001")).toBe("crosstest/vectors/TVS-000001.md");
+    expect(recordPathForObject("ADP-000002")).toBe("crosstest/adapters/ADP-000002/ADP-000002.md");
+    expect(recordPathForObject("PRF-000007")).toBe("proofs/registry/PRF-000007.md");
+
+    const witnessObj = {
+      schema: "shrincs-witness/1" as const,
+      kind: "python" as const,
+      entry: "repro.py",
+      pins: ["PIN-R4-libshrincs"],
+      expected_exit: 0,
+      timeout_sec: 90,
+    };
+    const findingMd = "---\nid: FND-000010\ntype: finding\ntitle: Witness parity\nclaim: Exact hashRecord match\n---\nRepro details.\n";
+    const expectedHash = hashRecordMarkdown("findings/FND-000010/finding.md", findingMd);
+    const { d, deps, calls, jobs } = setup();
+    deps.config.enabledJobTypes = ["harness-untrusted", "crosstest", "lean-build", "rocq-build"];
+    deps.config.launchTemplates = { "harness-untrusted": "lt-0abc", crosstest: "lt-ct", "lean-build": "lt-lean", "rocq-build": "lt-rocq" };
+    deps.github.compareCommits = async () => ({
+      files: [
+        { filename: "findings/FND-000010/evidence/repro.py", status: "added", sha: "1".repeat(40) },
+        { filename: "findings/FND-000010/evidence/witness.json", status: "added", sha: "2".repeat(40) },
+      ],
+    });
+    deps.github.getFileText = async (p) => {
+      if (p.endsWith("/witness.json")) return JSON.stringify(witnessObj);
+      if (p === "findings/FND-000010/finding.md") return findingMd;
+      return undefined;
+    };
+
+    const out = await d.handle(await arrive(d, calls, prEvent()));
+    const id = jobId(7, "harness-untrusted", SHA1);
+    expect(out).toEqual([`launched:${id}`]);
+    const written = JSON.parse(calls.text.at(-1)!.Body);
+    expect(written).toMatchObject({
+      object_id: "FND-000010",
+      content_hash: expectedHash,
+      witness: witnessObj,
+    });
+    await jobs.updateItem(id, { state: "FAILED", requeued: true });
+    await d.handle({ type: "requeue", job_id: id, market: "on-demand" });
+    expect(JSON.parse(calls.text.at(-1)!.Body)).toMatchObject({
+      job_id: jobId(7, "harness-untrusted", SHA1, 2),
+      object_id: "FND-000010",
+      content_hash: expectedHash,
+      witness: witnessObj,
+    });
+  });
+
+  it("SEC-06: inferObjectId refuses cross-finding mismatches and ambiguous multi-subject PRs", () => {
+    // Cross-finding attack: touching FND-000001 alongside FND-999999/evidence must NOT attribute to FND-000001 or FND-999999.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/dummy.txt", "findings/FND-999999/evidence/pass.sh"])).toBeUndefined();
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md", "findings/FND-999999/evidence/pass.sh"])).toBeUndefined();
+    // Multiple evidence dirs must fail closed to undefined.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/evidence/a.py", "findings/FND-000002/evidence/b.py"])).toBeUndefined();
+    // No evidence dir at all must fail closed to undefined.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md"])).toBeUndefined();
+    // Single finding with matching evidence succeeds.
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000010/finding.md", "findings/FND-000010/evidence/repro.py"])).toBe("FND-000010");
+    // Crosstest: multiple distinct TVS/ADP IDs return undefined; multiple paths for one ID succeed.
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md", "crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md", "crosstest/vectors/TVS-000002.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/v.jsonl", "crosstest/adapters/ADP-000002/run.py"])).toBeUndefined();
+    // Proofs: multiple distinct PRF IDs return undefined.
+    expect(inferObjectId("lean-build", ["proofs/registry/PRF-000001.md", "proofs/registry/PRF-000002.md", "proofs/lean/A.lean"])).toBeUndefined();
+    expect(inferObjectId("rocq-build", ["proofs/registry/PRF-000001.md", "proofs/registry/PRF-000002.md", "proofs/rocq/A.v"])).toBeUndefined();
+  });
+
+  it("SEC-06 / T-10: enforces baseRef, contentRepo, and live pr.state before consuming quota or launching VMs", async () => {
+    // jobWorthy enforces configured baseRef and contentRepo.
+    expect(jobWorthy(prEvent(), { baseRef: "main", contentRepo: "shrincsnet/shrincs.review" })).toBe(true);
+    expect(jobWorthy({ ...prEvent(), pr: { ...prEvent().pr!, base_ref: "other" } }, { baseRef: "main" })).toBe(false);
+    expect(jobWorthy({ ...prEvent(), repo: "evil/fork" }, { contentRepo: "shrincsnet/shrincs.review" })).toBe(false);
+
+    // Dispatcher rejects non-main base_ref and foreign repo events.
+    const badBase = setup();
+    expect(await badBase.d.handle({ type: "event", event: { ...prEvent(), pr: { ...prEvent().pr!, base_ref: "dev" } } })).toEqual(["ignored"]);
+    expect(badBase.calls.sent).toEqual([]);
+
+    const badRepo = setup();
+    badRepo.deps.config.contentRepo = "shrincsnet/shrincs.review";
+    expect(await badRepo.d.handle({ type: "event", event: { ...prEvent(), repo: "other/repo" } })).toEqual(["ignored"]);
+    expect(badRepo.calls.sent).toEqual([]);
+
+    // Closed PR during debounce window: no compare, no quota consumption, no VM launch.
+    const closed = setup();
+    closed.deps.github.getPr = async () => ({ state: "closed", head_sha: SHA1, base_ref: "main" });
+    const closedMsg = await arrive(closed.d, closed.calls, prEvent());
+    expect(await closed.d.handle(closedMsg)).toEqual(["pr-not-open"]);
+    expect(closed.calls.quota).toEqual([]);
+    expect(closed.calls.run).toEqual([]);
+
+    // Live head_sha moved: superseded without consuming quota.
+    const moved = setup();
+    moved.deps.github.getPr = async () => ({ state: "open", head_sha: SHA2, base_ref: "main" });
+    const movedMsg = await arrive(moved.d, moved.calls, prEvent());
+    expect(await moved.d.handle(movedMsg)).toEqual(["superseded"]);
+    expect(moved.calls.quota).toEqual([]);
+    expect(moved.calls.run).toEqual([]);
+
+    // Live PR open & matching: launches normally, and requeue refuses if closed afterwards.
+    const live = setup();
+    let prState = "open";
+    live.deps.github.getPr = async () => ({ state: prState, head_sha: SHA1, base_ref: "main" });
+    const liveMsg = await arrive(live.d, live.calls, prEvent());
+    const id = jobId(7, "harness-untrusted", SHA1);
+    expect(await live.d.handle(liveMsg)).toEqual([`launched:${id}`]);
+    await live.jobs.updateItem(id, { state: "FAILED", requeued: true });
+    prState = "closed";
+    expect(await live.d.handle({ type: "requeue", job_id: id, market: "on-demand" })).toEqual(["pr-not-open"]);
+    expect(live.calls.run).toHaveLength(1);
+  });
+
+  it("binds crosstest only to TVS vector sets and evidence jobs only to touched evidence findings", () => {
+    expect(inferObjectId("crosstest", ["crosstest/adapters/ADP-000002/ADP-000002.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001.md"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/generate.py"])).toBeUndefined();
+    expect(inferObjectId("crosstest", ["crosstest/vectors/TVS-000001/vectors.jsonl"])).toBe("TVS-000001");
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000002/evidence/repro.py"])).toBe("FND-000002");
+    expect(inferObjectId("harness-untrusted", ["findings/FND-000001/finding.md", "findings/FND-000002/evidence/repro.py"])).toBeUndefined();
+  });
+
+  it("a TVS crosstest PR that changes vectors.jsonl without the record emits the target id but no record hash", async () => {
+    const recordMd = "---\nid: TVS-000001\ntype: test-vector-set\ntitle: Vectors\ncount: 2\n---\nVectors.\n";
+    const recordHash = hashRecordMarkdown("crosstest/vectors/TVS-000001.md", recordMd);
+    const { d, deps, calls, jobs } = setup({
+      files: [{ filename: "crosstest/vectors/TVS-000001/vectors.jsonl", status: "modified" }],
+    });
+    deps.config.enabledJobTypes = ["crosstest"];
+    deps.config.launchTemplates = { crosstest: "lt-ct" };
+    deps.github.getFileText = async (p) => (p === "crosstest/vectors/TVS-000001.md" ? recordMd : undefined);
+    const id = jobId(7, "crosstest", SHA1);
+    expect(await d.handle(await arrive(d, calls, prEvent()))).toEqual([`launched:${id}`]);
+    const written = JSON.parse(calls.text.at(-1)!.Body);
+    expect(written.object_id).toBe("TVS-000001");
+    expect(written.content_hash).toBeUndefined();
+    expect(jobs.job(id)).toMatchObject({ object_id: "TVS-000001" });
+    expect(jobs.job(id).content_hash).toBeUndefined();
+
+    const both = setup({
+      files: [
+        { filename: "crosstest/vectors/TVS-000001.md", status: "modified" },
+        { filename: "crosstest/vectors/TVS-000001/vectors.jsonl", status: "modified" },
+      ],
+    });
+    both.deps.config.enabledJobTypes = ["crosstest"];
+    both.deps.config.launchTemplates = { crosstest: "lt-ct" };
+    both.deps.github.getFileText = async (p) => (p === "crosstest/vectors/TVS-000001.md" ? recordMd : undefined);
+    expect(await both.d.handle(await arrive(both.d, both.calls, prEvent()))).toEqual([`launched:${jobId(7, "crosstest", SHA1)}`]);
+    const withRecord = JSON.parse(both.calls.text.at(-1)!.Body);
+    expect(withRecord).toMatchObject({ object_id: "TVS-000001", content_hash: recordHash });
   });
 });

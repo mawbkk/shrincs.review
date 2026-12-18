@@ -24,9 +24,23 @@ it (protocol 0.3.0 section 2.3). Its own licence applies: MIT (Bitcoin Core). Pr
 - nothing else is exempt. `shrincsnet/rust-miniscript-dev`, `shrincsnet/bdk-dev` and `shrincsnet/mempool` stay
   link-and-pin sources under the limits below, like every `SHRINCS/*` repository.
 
+## Baseline R4 (2026-12-14, ADR 0046)
+
+The active baseline is R4 (`baseline/R4/`), carrying forward every R3 pin unchanged and adding/promoting `SHRINCS/libshrincs`:
+
+- `PIN-R4-libshrincs` promotes `SHRINCS/libshrincs` (`e33b4a62a686330f68b043e1c75ff70deeb8db71`) to a Tier-1 primary cross-review target with 42 verified C, Rocq, audit and test blobs under its stated `MIT` licence (Copyright (c) 2026 `remix7531`, Template C). CompCert and VST libraries remain excluded from our CI by default (Q-L3).
+- `PIN-R4-libshrincs-tutorial` (`0c572e747430af5a4fa7ddd7d3089fdffeb59d7d`, branch `tutorial`), `PIN-R4-libshrincs-hgrind` (`db679c5747bb63d21c9f4e6859b92b4729a0b672`, open `SHRINCS/libshrincs PR 1`) and `PIN-R4-libshrincs-full` (`8d3798fe60f03e12ad71669e55e1e993d7737029`, branch `ssprove/shrincs-rom`) pin companion branches of `SHRINCS/libshrincs` under the same `MIT` repository licence and link-and-pin rules (no upstream files copied).
+
+## Baseline R3 (2026-12-14, ADR 0045)
+
+Changes from R1/R2 (carried forward into R4):
+
+- `PIN-R3-bip` (carried as `PIN-R4-bip`) makes the BIP submission (`SHRINCS/bips` at `7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de`, head of `bitcoin/bips PR 2407`) the primary specification source document: `bip-XXXX.md` declares `CC0-1.0 OR MIT` (300/800 words, Template A); its copied `bip-XXXX/impl/shrincs.py` and `bip-XXXX/docs/state.md` carry no standalone licence header (50/150 words).
+- `PIN-R3-bip-src`, `PIN-R3-bip-impl` and `PIN-R3-bip-vectors` (carried into R4) advance `SHRINCS/shrincs-bip` 7 commits to `aba7b302fbd97059a52f06c3feb2acde9d3f56e0` under the same licence treatment as R1 (`SHRINCS.md` `CC0-1.0 OR MIT`, 300/800 words; `impl/shrincs.py`, `docs/state.md` and `tools/*` unlicensed, 50/150 words).
+
 ## Baseline R1 (2026-12-11, ADR 0021)
 
-The active baseline is R1 (`baseline/R1/`); the attribution lines and licence notes of each R1 pin are in its pin
+At R1 (`baseline/R1/`), the attribution lines and licence notes of each R1 pin are in its pin
 file. The R0 record below is unchanged and still governs quotations cited at R0. Changes at R1:
 
 - At `SHRINCS/shrincs-bip` `4a01ad55578d83931ffa4b29f6a8931691725a12`, `SHRINCS.md` still declares `CC0-1.0 OR MIT`
@@ -55,6 +69,40 @@ strict no-vendoring hygiene (C17). Practical effect:
 
 `CHECKSIGMUX` (PIN-R0-csm) carries an in-document BSD-3-Clause notice and is quoted under the same 300/800 limits
 with Template A, naming BSD-3-Clause and implying no endorsement.
+
+**BSD-3-Clause terms for quotations from CHECKSIGMUX.** `leaf-version-0xc2.mediawiki` and
+`schnorr-bip340.mediawiki` in `pqc-workgroup/CHECKSIGMUX` at `81bcdb2182341e15ad38089888eac635d4da228413d8a03e904558b90e5d54b6`
+(PIN-R0-csm to PIN-R4-csm) name their author as conduition and state the licence as BSD-3-Clause, with no separate
+copyright line. Quotations from them in this repository are redistributed under these terms:
+
+```text
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
+following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
+   disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the
+   following disclaimer in the documentation and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
+   products derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY,
+WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+**Which files a licence covers (`license_paths`).** A pin's `license` is what the upstream repository states, but a
+statement can cover only some of the pinned files. The pin's `license_paths` lists the files it covers; the checker
+quotes every other file of that pin, and any attribution that names no file, under the unlicensed limits (50/150
+words). At `5a6878a0` (`SHRINCS/shrincs-bip`) and `f3991612` (`SHRINCS/bips`) the Copyright section covers "this
+document and the SHRINCS reference code"; from `4a01ad55` on (including `aba7b302` and `7bfbd444`, pinned in R4) it
+says only "this document", so there the reference code, `docs/state.md`, `README.md` and `tools/*` are unlicensed.
+Each `CC0-1.0 OR MIT` and `BSD-3-Clause` pin lists its covered files accordingly (audited 2026-12-16 against the
+pinned commits).
 
 Files in `SHRINCS/shrincs-bip` without their own statement (`docs/state.md`, `gen_test_vectors.py`, `tests/**`,
 scripts) are treated as unlicensed: at most 50 words per quotation and 150 per node, Template A.
@@ -136,3 +184,11 @@ with its integrity hash, is used unmodified under its own license, and is emitte
 
 npm packages used by the platform code keep their own licences inside `node_modules` (installed, not committed);
 `bun.lock` pins them.
+
+## Removal requests
+
+If you hold the rights to material quoted in a record here and want it removed or shortened, open an issue on this
+repository titled `Removal request: <record ID or path>` that names the material and your claim to it. A maintainer
+replaces or shortens the quotation in a pull request. A merged change stays in git history; removing it from history
+as well needs a history rewrite, which GitHub's [DMCA takedown process](https://docs.github.com/en/site-policy/content-removal-policies/dmca-takedown-policy)
+also covers if you prefer to go through GitHub.

@@ -4,14 +4,19 @@ import { gzipSync, zstdCompressSync } from "node:zlib";
 import { mkdtempSync, readFileSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import * as Effect from "effect/Effect";
+import { TestClock } from "effect/testing";
+import { describe, expect, it } from "vitest";
+import { hashRecordMarkdown } from "../../../checker/src/auto-review.ts";
 import { verifyInternal } from "../../../checker/src/internal-hmac.ts";
 import { silentLogger } from "../lib/env.ts";
+import { runHttpClient } from "../lib/http-attempt.ts";
 import { FakeCompute, FakeInvoker, FakeKmsSigner, MemoryObjectStore, MemoryQueue, MemoryTable, StaticSecrets, fakeFetch, jsonResponse, type FakeRequest } from "../lib/fakes.ts";
 import { makeDispatcherHandler } from "../dispatcher/main.ts";
 import { makeCollectorHandler } from "../result-collector/main.ts";
 import { makeReaperHandler } from "../reaper/main.ts";
-import { makeMergeQueueHandler } from "../merge-queue/main.ts";
+import { makeMergeQueueHandler, makeMergeQueueHandlerEffect, SCAN_CURSOR_KEY } from "../merge-queue/main.ts";
+import type { MergeQueueEvent } from "../merge-queue/handler.ts";
 import { makeReconcilerHandler } from "../reconciler/main.ts";
 import { brokerFromEnv } from "../broker/main.ts";
 import { RESYNC_LABEL, RESYNC_SCOPE } from "../broker/core.ts";
@@ -44,8 +49,10 @@ describe("dispatcher main", () => {
     const queue = new MemoryQueue();
     const invoker = new FakeInvoker({ "broker-dispatcher": brokerToken });
     const quota: boolean[] = [];
+    const findingMd = "---\nid: FND-000010\ntype: finding\ntitle: Example\nclaim: Claim\n---\nBody text.\n";
     const f = fakeFetch(
       gh("GET", `/repos/${REPO}/compare/main...${SHA}`, () => jsonResponse({ status: "ahead", ahead_by: 1, behind_by: 0, commits: [], files: [{ filename: "findings/FND-000010/evidence/poc.py", status: "added" }] })),
+      gh("GET", `/repos/${REPO}/contents/findings/FND-000010/finding.md`, () => jsonResponse({ encoding: "base64", content: Buffer.from(findingMd).toString("base64") })),
       gh("GET", `/repos/${REPO}/tarball/${SHA}`, () => new Response(new Uint8Array(4096), { status: 200, headers: { "content-length": "4096" } })),
       api("POST", "/internal/quotas/consume", (r) => {
         quota.push(signed(r));
@@ -71,7 +78,17 @@ describe("dispatcher main", () => {
     expect(await table.get("jobs", { job_id: jobId(7, "harness-untrusted", SHA) })).toMatchObject({ state: "RUNNING", instance_id: inst!.id });
     expect(quota).toEqual([true]);
     const jobJson = JSON.parse((await store.get("staging", `jobs/${ROLE}:${inst!.id}/job.json`))!.toString());
-    expect(jobJson).toEqual({ schema: "shrincs-job-1", job_id: jobId(7, "harness-untrusted", SHA), instance_id: inst!.id, job_type: "harness-untrusted", timeout_minutes: 15, evidence_dirs: ["findings/FND-000010/evidence"], test: null });
+    expect(jobJson).toEqual({
+      schema: "shrincs-job-1",
+      job_id: jobId(7, "harness-untrusted", SHA),
+      instance_id: inst!.id,
+      job_type: "harness-untrusted",
+      timeout_minutes: 15,
+      evidence_dirs: ["findings/FND-000010/evidence"],
+      object_id: "FND-000010",
+      content_hash: hashRecordMarkdown("findings/FND-000010/finding.md", findingMd),
+      test: null,
+    });
   });
 
   it("quarantine: a test message streams the fixture from S3 (no GitHub, no Task API) and writes job.json", async () => {
@@ -181,30 +198,36 @@ function openPullsPage(pulls: { number: number; node_id: string; head: { sha: st
   return { data: { repository: { pullRequests: { pageInfo: { hasNextPage: false, endCursor: "c1" }, nodes } } } };
 }
 
+/** The merge-queue handler with its Effect Clock (a TestClock) read through `clock.now` (epoch ms) on every call. */
+function mergeQueueAt(env: Parameters<typeof makeMergeQueueHandlerEffect>[0], ports: Parameters<typeof makeMergeQueueHandlerEffect>[1], now: number) {
+  const handle = makeMergeQueueHandlerEffect(env, ports);
+  const clock = { now };
+  const h = (ev: MergeQueueEvent) => runHttpClient(Effect.gen(function* () {
+    yield* TestClock.setTime(clock.now);
+    return yield* handle(ev);
+  }).pipe(Effect.provide(TestClock.layer())));
+  return Object.assign(h, { clock });
+}
+
 describe("merge-queue main", () => {
   it.each(["core", "graphql", "unknown"])("defers webhook hints only for exhausted REST core quota (%s)", async (resource) => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(NOW.getTime());
-    try {
-      const f = fakeFetch(gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () =>
-        jsonResponse({ message: "rate limited" }, 403, {
-          "x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "retry-after": "60",
-        })));
-      const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge" },
-        { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, logger: silentLogger });
-      const hint = { kind: "pull_request.labeled", pr: { number: 42 } };
-      await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
-      if (resource === "core") {
-        expect(await h(hint)).toMatchObject({ truncated: true, calls: 0, enqueued: [] });
-        expect(f.requests).toHaveLength(1);
-        await expect(h({ source: "aws.events" })).rejects.toMatchObject({ name: "RateLimitedError" });
-        expect(f.requests).toHaveLength(2);
-        clock.mockReturnValue(NOW.getTime() + 60_001);
-      }
-      await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
-      expect(f.requests).toHaveLength(resource === "core" ? 3 : 2);
-    } finally {
-      clock.mockRestore();
+    const f = fakeFetch(gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () =>
+      jsonResponse({ message: "rate limited" }, 403, {
+        "x-ratelimit-resource": resource, "x-ratelimit-remaining": "0", "retry-after": "60",
+      })));
+    const h = mergeQueueAt({ ...base, BROKER_FUNCTION_NAME: "broker-merge" },
+      { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, logger: silentLogger }, NOW.getTime());
+    const hint = { kind: "pull_request.labeled", pr: { number: 42 } };
+    await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
+    if (resource === "core") {
+      expect(await h(hint)).toMatchObject({ truncated: true, calls: 0, enqueued: [] });
+      expect(f.requests).toHaveLength(1);
+      await expect(h({ source: "aws.events" })).rejects.toMatchObject({ name: "RateLimitedError" });
+      expect(f.requests).toHaveLength(2);
+      h.clock.now = NOW.getTime() + 60_001;
     }
+    await expect(h(hint)).rejects.toMatchObject({ name: "RateLimitedError" });
+    expect(f.requests).toHaveLength(resource === "core" ? 3 : 2);
   });
 
   it("ignores failed gates, foreign repositories and destroyed groups before any reads", async () => {
@@ -228,7 +251,7 @@ describe("merge-queue main", () => {
     let rejectLookup = false;
     let removals: { createdAt: string }[] = [];
     const f = fakeFetch(
-      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['api/**']")),
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['rust-api/**']")),
       ...pulls.flatMap((p) => [
         gh("GET", `/repos/${REPO}/pulls/${p.number}`, () => jsonResponse(p)),
         gh("GET", `/repos/${REPO}/pulls/${p.number}/files`, () => jsonResponse([{ filename: "reviews/REV-000001.md" }])),
@@ -276,7 +299,7 @@ describe("merge-queue main", () => {
     ];
     const seen: Record<string, unknown>[] = [];
     const f = fakeFetch(
-      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['api/**']")),
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['rust-api/**']")),
       gh("POST", "/graphql", (r) => {
         const { query, variables } = JSON.parse(r.body);
         if (query.includes("mergeQueue(branch:")) {
@@ -288,26 +311,22 @@ describe("merge-queue main", () => {
     );
     const invoker = new FakeInvoker({ "broker-merge": brokerToken });
     const env = { AWS_REGION: "us-east-1", CONTENT_REPO: REPO, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH };
-    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-12T23:43:00Z"));
-    try {
-      const h = makeMergeQueueHandler({ ...env, HYGIENE_FUNCTION_NAME: "hygiene-fn" }, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger });
-      expect(await h({})).toMatchObject({ enqueued: [], gate_requested: [1, 5] });
-      expect(seen).toEqual([{ owner: REPO.split("/")[0], name: REPO.split("/")[1], base: "main", gate: "shrincs-gate", first: 3 }]);
-      expect(invoker.calls.filter((c) => c.async)).toEqual([1, 5].map((n) => ({
-        name: "hygiene-fn", async: true,
-        payload: {
-          kind: "merge_group.checks_requested", delivery: `merge-queue-gate-${`${n + 1}`.repeat(40)}`, repo: REPO, sender: { id: null, login: null },
-          merge_group: { head_sha: `${n + 1}`.repeat(40), head_ref: `refs/heads/gh-readonly-queue/main/pr-${n}-${`${n}`.repeat(40)}`, base_sha: `${n}`.repeat(40), base_ref: "refs/heads/main" },
-        },
-      })));
-      // A webhook-driven run does not look, and without the variable the scan does not either.
-      await h({ kind: "pull_request.labeled", pr: { number: 99 } }).catch(() => {});
-      const plain = makeMergeQueueHandler(env, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger });
-      expect((await plain({})).gate_requested).toBeUndefined();
-      expect(seen).toHaveLength(1);
-    } finally {
-      clock.mockRestore();
-    }
+    const at = Date.parse("2026-12-12T23:43:00Z");
+    const h = mergeQueueAt({ ...env, HYGIENE_FUNCTION_NAME: "hygiene-fn" }, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger }, at);
+    expect(await h({})).toMatchObject({ enqueued: [], gate_requested: [1, 5] });
+    expect(seen).toEqual([{ owner: REPO.split("/")[0], name: REPO.split("/")[1], base: "main", gate: "shrincs-gate", first: 3 }]);
+    expect(invoker.calls.filter((c) => c.async)).toEqual([1, 5].map((n) => ({
+      name: "hygiene-fn", async: true,
+      payload: {
+        kind: "merge_group.checks_requested", delivery: `merge-queue-gate-${`${n + 1}`.repeat(40)}`, repo: REPO, sender: { id: null, login: null },
+        merge_group: { head_sha: `${n + 1}`.repeat(40), head_ref: `refs/heads/gh-readonly-queue/main/pr-${n}-${`${n}`.repeat(40)}`, base_sha: `${n}`.repeat(40), base_ref: "refs/heads/main" },
+      },
+    })));
+    // A webhook-driven run does not look, and without the variable the scan does not either.
+    await h({ kind: "pull_request.labeled", pr: { number: 99 } }).catch(() => {});
+    const plain = mergeQueueAt(env, { invoker, fetch: f, sleep: async () => {}, logger: silentLogger }, at);
+    expect((await plain({})).gate_requested).toBeUndefined();
+    expect(seen).toHaveLength(1);
   });
 
   it.each([
@@ -320,7 +339,7 @@ describe("merge-queue main", () => {
     const checkRunsPath = `/repos/${REPO}/commits/${SHA}/check-runs`;
     const commitPullsPath = `/repos/${REPO}/commits/${SHA}/pulls`;
     const f = fakeFetch(
-      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform:\n  - \"api/**\"\n", { status: 200, headers: { "content-type": "application/vnd.github.raw+json; charset=utf-8" } })),
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform:\n  - \"rust-api/**\"\n", { status: 200, headers: { "content-type": "application/vnd.github.raw+json; charset=utf-8" } })),
       gh("GET", `/repos/${REPO}/pulls/1`, () => jsonResponse(pr)),
       gh("GET", `/repos/${REPO}/pulls/1/files`, () => jsonResponse([{ filename: "findings/FND-000010/finding.md", status: "added", additions: 1, deletions: 0, changes: 1 }])),
       gh("GET", checkRunsPath, () => jsonResponse({ check_runs: [{
@@ -380,7 +399,7 @@ describe("merge-queue main", () => {
     const warned: string[] = [];
     const seen: { gate: boolean; variables: Record<string, unknown> }[] = [];
     const f = fakeFetch(
-      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['api/**']")),
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['rust-api/**']")),
       ...pulls.flatMap((p) => [
         gh("GET", `/repos/${REPO}/pulls/${p.number}`, () => jsonResponse(p)),
         gh("GET", `/repos/${REPO}/pulls/${p.number}/files`, () => jsonResponse([{ filename: "reviews/REV-000001.md" }])),
@@ -444,7 +463,7 @@ describe("merge-queue main", () => {
       app: { slug: "github-actions" },
     }));
     const f = fakeFetch(
-      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['api/**']")),
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['rust-api/**']")),
       gh("GET", `/repos/${REPO}/pulls/1`, () => jsonResponse(p)),
       gh("GET", `/repos/${REPO}/commits/${SHA}/check-runs`, (r) => {
         const pg = Number(r.url.searchParams.get("page") ?? "1");
@@ -454,6 +473,45 @@ describe("merge-queue main", () => {
     const h = makeMergeQueueHandler({ ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH },
       { invoker: new FakeInvoker({ "broker-merge": brokerToken }), fetch: f, sleep: async () => {}, logger: silentLogger });
     expect(await h({ pr: { number: 1 } })).toMatchObject({ enqueued: [], skipped: { 1: "check-failed" } });
+  });
+
+  it("persists and resumes the scheduled scan cursor across cold-start Lambda instances via S3", async () => {
+    const store = new MemoryObjectStore();
+    await store.put("audit-bucket", SCAN_CURSOR_KEY, JSON.stringify({ cursor: "c-saved", cycle: 3 }));
+    const seenAfter: (string | null)[] = [];
+    const f = fakeFetch(
+      gh("GET", `/repos/${REPO}/contents/policy/paths.yaml`, () => new Response("platform: ['rust-api/**']")),
+      gh("POST", "/graphql", (r) => {
+        const { query, variables } = JSON.parse(r.body);
+        if (query.includes("pullRequests(")) {
+          seenAfter.push(variables.after);
+          return jsonResponse({
+            data: {
+              repository: {
+                pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+              },
+            },
+          });
+        }
+        return jsonResponse({ data: {} });
+      }),
+    );
+    // Cold-start instance 1 loads { cursor: "c-saved", cycle: 3 } from S3, hits end of scan, increments cycle to 4, and saves.
+    const h1 = makeMergeQueueHandler(
+      { ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH, QUEUE_CI_BUCKET: "audit-bucket" },
+      { invoker: new FakeInvoker({ "broker-merge": brokerToken }), store, fetch: f, sleep: async () => {}, logger: silentLogger },
+    );
+    await h1({ source: "aws.events", time: "2026-12-12T12:00:00Z" });
+    expect(seenAfter).toEqual(["c-saved"]);
+    expect(JSON.parse((await store.get("audit-bucket", SCAN_CURSOR_KEY))!.toString("utf8"))).toEqual({ cycle: 4 });
+
+    // Cold-start instance 2 loads { cycle: 4 } (no cursor) and starts from page 1.
+    const h2 = makeMergeQueueHandler(
+      { ...base, BROKER_FUNCTION_NAME: "broker-merge", GITHUB_API_BASE: GH, QUEUE_CI_BUCKET: "audit-bucket" },
+      { invoker: new FakeInvoker({ "broker-merge": brokerToken }), store, fetch: f, sleep: async () => {}, logger: silentLogger },
+    );
+    await h2({ source: "aws.events", time: "2026-12-12T12:05:00Z" });
+    expect(seenAfter).toEqual(["c-saved", null]);
   });
 });
 
@@ -471,7 +529,7 @@ describe("reconciler main", () => {
       { secrets: new StaticSecrets({ "arn:hmac": HMAC }), invoker: broker, store, fetch: f, sleep: async () => {}, now, logger: silentLogger });
     const r = await h();
     expect(r).toMatchObject({ redelivered: ["g-1"], resynced: [5], api_reachable: true, errors: [] });
-    expect(broker.calls.map((c) => (c.payload as { action?: string }).action ?? c.name)).toEqual(["list-deliveries", "redeliver", "list-lease-unverified", "hygiene"]);
+    expect(broker.calls.map((c) => (c.payload as { action?: string }).action ?? c.name)).toEqual(["list-deliveries", "redeliver", "list-lease-unverified", "list-author-unverified", "hygiene"]);
     expect(JSON.parse((await store.get("audit", "reconciler/checkpoint.json"))!.toString()).redelivered).toHaveProperty("g-1");
     expect((await h()).redelivered).toEqual([]);
   });
@@ -515,7 +573,11 @@ describe("reconciler main", () => {
     const r = await h();
     expect(r).toMatchObject({ redelivered: ["0b989ba4-242f-11e5-81e1-c7b6966d2516"], resynced: [5], errors: [] });
     expect(invoker.calls.map((call) => call.payload)).toContainEqual({ action: "redeliver", ids: [BIG] });
-    expect(ghCalls).toEqual([`/app/hook/deliveries/${BIG}/attempts`, `/repos/${REPO}/issues?labels=${RESYNC_LABEL} Bearer ghs_internal`]);
+    expect(ghCalls).toEqual([
+      `/app/hook/deliveries/${BIG}/attempts`,
+      `/repos/${REPO}/issues?labels=${RESYNC_LABEL} Bearer ghs_internal`,
+      `/repos/${REPO}/issues?labels=hygiene:author-unverified Bearer ghs_internal`,
+    ]);
     expect(minted).toEqual([RESYNC_SCOPE]);
     // The read-only token never leaves the broker.
     expect(JSON.stringify(invoker.calls)).not.toContain("ghs_internal");
@@ -607,10 +669,14 @@ describe("sweeper main", () => {
 
 describe("webhook-ingest merge-queue routing", () => {
   const cfg = { platformRepo: REPO, siteWorkflowPath: ".github/workflows/site.yml" };
-  it("routes only shrincs-gate check_run completions (and check_suite completions) to merge-queue", () => {
+  it("routes only shrincs-gate check_run completions and successful Actions PR check_suite completions to merge-queue", () => {
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success" } }, cfg)).toContain("merge-queue");
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-job/harness-untrusted" } }, cfg)).not.toContain("merge-queue");
     expect(sideRoutesFor("check_run", "created", { check_run: { name: "shrincs-gate" } }, cfg)).not.toContain("merge-queue");
-    expect(sideRoutesFor("check_suite", "completed", {}, cfg)).toContain("merge-queue");
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { app: { slug: "github-actions" }, conclusion: "success", head_branch: "m/fix" } }, cfg)).toContain("merge-queue");
+    expect(sideRoutesFor("check_suite", "completed", {}, cfg)).not.toContain("merge-queue");
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { app: { slug: "shrincs-review-bot" }, conclusion: "success" } }, cfg)).not.toContain("merge-queue");
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { app: { slug: "github-actions" }, conclusion: "success", head_branch: "main" } }, cfg)).not.toContain("merge-queue");
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { app: { slug: "github-actions" }, conclusion: "success", head_branch: "gh-readonly-queue/main/pr-1-abc" } }, cfg)).not.toContain("merge-queue");
   });
 });

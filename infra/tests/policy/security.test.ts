@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { INFRA, jsonencodeLiteral, read, rel, resources, stripComments, tfFiles, walk } from "./hcl.ts";
 
@@ -86,14 +87,147 @@ describe("edge WAFv2 and security EventBridge feeds", () => {
     expect(dist?.body).toMatch(/web_acl_id\s*=\s*var\.enable_waf \? aws_wafv2_web_acl\.site\[0\]\.arn : null/);
   });
 
-  it("observability routes GuardDuty, Access Analyzer, protocol-signing SSM reads and root/storage changes to alerts", () => {
+  it("observability routes GuardDuty, Access Analyzer, protocol-signing SSM reads, root/storage and compute/edge changes to alerts", () => {
     const obs = tf.find((t) => t.path === "modules/observability/main.tf")?.code ?? "";
-    for (const r of ["guardduty_findings", "access_analyzer_findings", "protocol_signing_access", "root_and_storage_changes"]) {
+    for (const r of ["guardduty_findings", "access_analyzer_findings", "protocol_signing_access", "root_and_storage_changes", "compute_edge_changes"]) {
       expect(resources(obs, "aws_cloudwatch_event_rule").some((b) => b.name === r), r).toBe(true);
       expect(resources(obs, "aws_cloudwatch_event_target").some((b) => b.name === r), r).toBe(true);
     }
     expect(obs).toMatch(/\/shrincs\/protocol-signing\//);
+    const proto = resources(obs, "aws_cloudwatch_event_rule").find((b) => b.name === "protocol_signing_access")?.body ?? "";
+    expect(proto).toContain('"GetParameterHistory"');
+    expect(proto).toContain('"DeleteParameters"');
+    expect(proto).toMatch(/\bnames\s*=\s*\[\{\s*prefix\s*=\s*"\/shrincs\/protocol-signing\/"\s*\}\]/);
+    expect(proto).toMatch(/\bpath\s*=\s*\["\/",\s*"\/shrincs",\s*"\/shrincs\/"\]/);
   });
+
+  it("artifacts CloudFront distribution wires a per-IP rate-limiting WAFv2 WebACL and site WAF caps /* (SEC-21)", () => {
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    const siteWaf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "site");
+    expect(siteWaf?.body).toMatch(/name\s*=\s*"rate-limit-default"/);
+    const artWaf = resources(web, "aws_wafv2_web_acl").find((r) => r.name === "artifacts");
+    expect(artWaf).toBeDefined();
+    expect(artWaf?.body).toMatch(/scope\s*=\s*"CLOUDFRONT"/);
+    expect(artWaf?.body).toMatch(/rate_based_statement/);
+    const artDist = resources(web, "aws_cloudfront_distribution").find((r) => r.name === "artifacts");
+    expect(artDist?.body).toMatch(/web_acl_id\s*=\s*var\.enable_artifacts_waf \? aws_wafv2_web_acl\.artifacts\[0\]\.arn : null/);
+  });
+
+  it("CloudFront response headers enforce >=1yr HSTS+includeSubDomains, API no-referrer, Permissions-Policy, and artifacts sandbox+DENY (SEC-22)", () => {
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    const webVars = tf.find((t) => t.path === "modules/web-host/variables.tf")?.code ?? "";
+    expect(webVars).toMatch(/variable "hsts_max_age_seconds"[\s\S]*?default\s*=\s*31536000\b/);
+    expect(webVars).toMatch(/variable "hsts_include_subdomains"[\s\S]*?default\s*=\s*true\b/);
+    const apiPol = resources(web, "aws_cloudfront_response_headers_policy").find((r) => r.name === "api")?.body ?? "";
+    expect(apiPol).toMatch(/referrer_policy\s*=\s*"no-referrer"/);
+    expect(apiPol).toContain("Permissions-Policy");
+    const artPol = resources(web, "aws_cloudfront_response_headers_policy").find((r) => r.name === "artifacts")?.body ?? "";
+    expect(artPol).toMatch(/content_security_policy\s*=\s*"sandbox; frame-ancestors 'none'"/);
+    expect(artPol).toMatch(/frame_option\s*=\s*"DENY"/);
+    expect(artPol).toMatch(/referrer_policy\s*=\s*"no-referrer"/);
+    expect(artPol).toContain("Permissions-Policy");
+    const siteDist = resources(web, "aws_cloudfront_distribution").find((r) => r.name === "site")?.body ?? "";
+    expect(siteDist).toMatch(/for_each\s*=\s*local\.api_paths[\s\S]*?response_headers_policy_id\s*=\s*aws_cloudfront_response_headers_policy\.api\.id/);
+  });
+
+  it("mirror-bridge isolates single-caller brokers, scopes logs, reserves concurrency, and avoids wildcard managed policies (SEC-17)", () => {
+    const mb = tf.find((t) => t.path === "modules/mirror-bridge/main.tf")?.code ?? "";
+    expect(mb).not.toMatch(/AWSLambdaBasicExecutionRole/);
+    const trBroker = resources(mb, "aws_lambda_function").find((r) => r.name === "broker_mirror_translator")?.body ?? "";
+    const syBroker = resources(mb, "aws_lambda_function").find((r) => r.name === "broker_mirror_sync")?.body ?? "";
+    expect(trBroker).toMatch(/reserved_concurrent_executions\s*=/);
+    expect(trBroker).not.toMatch(/contents\s*=\s*"write"/);
+    expect(syBroker).toMatch(/contents\s*=\s*"write"/);
+    expect(resources(mb, "aws_lambda_permission").map((r) => r.name).sort()).toEqual([
+      "broker_mirror_sync_caller",
+      "broker_mirror_translator_caller",
+      "mirror_reconciler", // EventBridge, pinned to the 15-minute rule
+      "mirror_webhook_url",
+      "mirror_webhook_url_invoke",
+    ]);
+    for (const fn of resources(mb, "aws_lambda_function")) {
+      expect(fn.body, fn.name).toMatch(/reserved_concurrent_executions\s*=/);
+    }
+    for (const esm of resources(mb, "aws_lambda_event_source_mapping")) {
+      expect(esm.body, esm.name).toMatch(/maximum_concurrency\s*=\s*2\b/);
+    }
+  });
+
+  it("orchestrator replaces AWSLambdaVPCAccessExecutionRole with minimal ENI permissions and scopes scheduler trust (SEC-20)", () => {
+    const orch = tf.find((t) => t.path === "modules/orchestrator/main.tf")?.code ?? "";
+    expect(orch).not.toMatch(/AWSLambdaVPCAccessExecutionRole/);
+    expect(orch).toMatch(/ec2:CreateNetworkInterface/);
+    expect(orch).toMatch(/ec2:DeleteNetworkInterface/);
+    expect(orch).toMatch(/scheduler\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
+  });
+
+  it("brokers reserve concurrency by default and hygiene is not capped below its peak; GitHub rulesets enforce last-push approval and refs/tags/* (SEC-19, SEC-23)", () => {
+    const gabVars = tf.find((t) => t.path === "modules/github-app-broker/variables.tf")?.code ?? "";
+    expect(gabVars).toMatch(/variable "hygiene_reserved_concurrency"[\s\S]*?default\s*=\s*-1\b/);
+    expect(gabVars).toMatch(/variable "broker_reserved_concurrency"[\s\S]*?default\s*=\s*2\b/);
+    const gh = tf.find((t) => t.path === "modules/github/main.tf")?.code ?? "";
+    const mainRuleset = resources(gh, "github_repository_ruleset").find((r) => r.name === "main")?.body ?? "";
+    expect(mainRuleset).toMatch(/require_last_push_approval\s*=\s*true\b/);
+    const allTags = resources(gh, "github_repository_ruleset").find((r) => r.name === "all_tags")?.body ?? "";
+    expect(allTags).toMatch(/include\s*=\s*\["refs\/tags\/\*"\]/);
+  });
+
+  it("runner nftables, squid private_dst, release installers, S3/IAM/SES conditions and systemd units enforce defense-in-depth (SEC-25, SEC-26)", () => {
+    const nft = read(join(INFRA, "images/runner/agent/nftables.conf"));
+    expect(nft).toContain("meta skuid { 1001, 100000-165535 } counter name runner_dropped drop");
+    const squid = read(join(INFRA, "modules/egress-proxy/squid.conf.tftpl"));
+    expect(squid).toContain("acl private_dst dst 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16");
+    expect(squid).toMatch(/http_access deny private_dst[\s\S]*http_access allow CONNECT/);
+    for (const p of ["modules/web-host/install-release.sh.tftpl", "modules/merge-train/install-release.sh.tftpl"]) {
+      const s = read(join(INFRA, p));
+      expect(s, p).toContain("-K -");
+      expect(s, p).not.toContain('--user "$AK:$SK"');
+    }
+    const rf = tf.find((t) => t.path === "modules/runner-fleet/main.tf")?.code ?? "";
+    expect(rf).toMatch(/StringNotEquals\s*=\s*\{\s*"s3:if-none-match"\s*=\s*"\*"\s*\}/);
+    expect(rf).toMatch(/budgets\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
+    const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+    expect(web).toMatch(/dlm\.amazonaws\.com[\s\S]*?aws:SourceAccount/);
+    const mail = tf.find((t) => t.path === "envs/mail/main.tf")?.code ?? "";
+    expect(mail).toMatch(/test\s*=\s*"Null"\s+variable\s*=\s*"ses:Recipients"\s+values\s*=\s*\["false"\]/);
+    for (const unit of ["shrincs-api.service", "litestream.service", "shrincs-export.service", "shrincs-snapshot.service"]) {
+      expect(read(join(INFRA, "host/systemd", unit)), unit).toMatch(/^ProtectProc=invisible$/m);
+    }
+    expect(read(join(INFRA, "host/systemd/shrincs-api.service"))).toMatch(/^ExecStartPost=\/bin\/rm -f \/run\/shrincs\/api-secrets\.env$/m);
+    const install = read(join(INFRA, "host/install.sh"));
+    expect(install).toContain('runuser -u "$SVC_USER"');
+    expect(install).toContain('chmod 0600 "${CFG[DB_PATH]}"');
+    expect(install).toContain('grep -Fvx "$VERSION"');
+  });
+});
+
+describe("site content security policy (03 §2.3 A)", () => {
+  const REPO = join(INFRA, "..");
+  const literal = (text: string, re: RegExp, where: string): string => {
+    const m = re.exec(text);
+    expect(m, `no CSP string in ${where}`).not.toBeNull();
+    return m?.[1] ?? "";
+  };
+  const web = tf.find((t) => t.path === "modules/web-host/main.tf")?.code ?? "";
+  const served = literal(web, /\bsite_csp\s*=\s*"([^"]+)"/, "modules/web-host/main.tf");
+
+  it("lets the browser fetch from the site's own origin only", () => {
+    const directives = new Map(served.split(";").map((d) => d.trim().split(/\s+/)).map(([name, ...values]) => [name, values.join(" ")]));
+    expect(directives.get("connect-src")).toBe("'self'");
+    expect(served).not.toMatch(/https?:/);
+    expect(resources(web, "aws_cloudfront_response_headers_policy").find((r) => r.name === "site")?.body).toMatch(/content_security_policy\s*=\s*local\.site_csp\b/);
+  });
+
+  // The smoke check and the e2e specs that serve pages under production's policy keep their own copy of it.
+  for (const [path, re] of [
+    ["scripts/smoke/checks.ts", /export const EXPECTED_CSP = "([^"]+)";/],
+    ["tests/e2e/graph.spec.ts", /const CSP = "([^"]+)";/],
+    ["tests/e2e/steps.spec.ts", /const CSP = "([^"]+)";/],
+  ] as const) {
+    it(`${path} pins the policy the site is served with`, () => {
+      expect(literal(read(join(REPO, path)), re, path)).toBe(served);
+    });
+  }
 });
 
 describe("providers pinned exactly", () => {
@@ -163,7 +297,7 @@ describe("runner isolation in IaC (03 §2.3 B, §3.1)", () => {
   });
 });
 
-describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operator 2026-12-10)", () => {
+describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operator 2026-12-10, changes only since 2026-12-15)", () => {
   const obs = read(`${INFRA}modules/observability/main.tf`);
   const rule = resources(obs, "aws_cloudwatch_event_rule").find((b) => b.name === "sensitive_changes");
   const KMS_CONTROL = [
@@ -175,25 +309,27 @@ describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operat
   type Branch = Record<string, unknown[]>;
   const pattern = jsonencodeLiteral(rule?.body ?? "") as { "detail-type": unknown[]; detail: Branch & { $or?: Branch[] } };
 
-  // The subset of EventBridge matching this pattern uses: exact strings, `anything-but: {prefix}`, and `$or` in `detail`.
-  const fieldMatches = (allowed: unknown[], v: string) =>
-    allowed.some((a) => {
-      if (typeof a === "string") return a === v;
+  // The subset of EventBridge matching this pattern uses: exact strings and booleans, `anything-but: {prefix}`, and `$or`
+  // in `detail`. A field the event lacks never matches.
+  const fieldMatches = (allowed: unknown[], v: string | boolean | undefined) =>
+    v !== undefined && allowed.some((a) => {
+      if (typeof a === "string" || typeof a === "boolean") return a === v;
+      if (typeof v !== "string") return false;
       const prefix = (a as { "anything-but"?: { prefix?: unknown } })["anything-but"]?.prefix;
       return typeof prefix === "string" && !v.startsWith(prefix);
     });
-  const matches = (eventSource: string, eventName: string) => {
-    const d: Record<string, string> = { eventSource, eventName };
+  const matches = (eventSource: string, eventName: string, readOnly = false) => {
+    const d: Record<string, string | boolean> = { eventSource, eventName, readOnly };
     const branches = pattern.detail.$or ?? [pattern.detail];
-    return fieldMatches(pattern["detail-type"], "AWS API Call via CloudTrail") && branches.some((b) => Object.entries(b).every(([k, allowed]) => fieldMatches(allowed, d[k] ?? "")));
+    return fieldMatches(pattern["detail-type"], "AWS API Call via CloudTrail") && branches.some((b) => Object.entries(b).every(([k, allowed]) => fieldMatches(allowed, d[k])));
   };
 
-  it("is exactly the operator's pattern: detail-type plus detail.$or (non-KMS non-Get*, KMS control plane only)", () => {
+  it("is exactly the operator's pattern: detail-type plus detail.$or (non-KMS mutating non-Get*, KMS control plane only)", () => {
     expect(pattern).toEqual({
       "detail-type": ["AWS API Call via CloudTrail"],
       detail: {
         $or: [
-          { eventSource: OTHER, eventName: [{ "anything-but": { prefix: "Get" } }] },
+          { eventSource: OTHER, eventName: [{ "anything-but": { prefix: "Get" } }], readOnly: [false] },
           { eventSource: ["kms.amazonaws.com"], eventName: KMS_CONTROL },
         ],
       },
@@ -211,5 +347,15 @@ describe("sensitive-changes EventBridge rule (03 §2.3 G; narrowed by the operat
       expect(matches(s, "PutRolePolicy"), s).toBe(true);
     }
     expect(matches("s3.amazonaws.com", "PutBucketPolicy")).toBe(false);
+  });
+
+  it("read-only calls never alert: CloudTrail searches and IAM listings were 856 of 1,481 alert emails (2026-12-13..15)", () => {
+    expect(matches("cloudtrail.amazonaws.com", "LookupEvents", true)).toBe(false);
+    for (const n of ["ListAttachedRolePolicies", "ListRolePolicies", "ListRoles", "ListPolicies"]) expect(matches("iam.amazonaws.com", n, true), n).toBe(false);
+    for (const n of ["ListHostedZones", "ListResourceRecordSets"]) expect(matches("route53.amazonaws.com", n, true), n).toBe(false);
+    // Changes still alert, including turning off the trail or the detector.
+    for (const [s, n] of [["cloudtrail.amazonaws.com", "StopLogging"], ["cloudtrail.amazonaws.com", "DeleteTrail"], ["guardduty.amazonaws.com", "DeleteDetector"], ["route53.amazonaws.com", "ChangeResourceRecordSets"], ["iam.amazonaws.com", "CreateAccessKey"]] as const) {
+      expect(matches(s, n), `${s} ${n}`).toBe(true);
+    }
   });
 });

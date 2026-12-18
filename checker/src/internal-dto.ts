@@ -1,4 +1,4 @@
-// Shared internal Task API DTOs (api/src/{app,ops,internal}.ts <-> infra/lambdas/lib/task-api.ts).
+// Shared internal Task API DTOs (rust-api/src/{ops,internal,http_internal}.rs <-> infra/lambdas/lib/task-api.ts).
 // Single source of truth for the /internal/* wire shapes (ADR 5014, ADR 5022).
 
 export interface LeaseVerifyResult {
@@ -17,6 +17,17 @@ export interface LeaseVerifyResult {
    * record whose sequential ID is in neither list. Absent from an API older than this field: the gate skips the check.
    */
   holder_reserved_ids?: string[];
+  /**
+   * The lease's task subject (e.g. `FND-000123`, `FND-000123#escalation`, `GRV-000042`) and round, when the task has
+   * one. The gate binds a review PR to them, so a review lease cannot review a different record or round.
+   */
+  subject?: string | null;
+  subject_round?: number | null;
+}
+
+export interface HeldIdsResult {
+  holder: number;
+  reserved_ids: string[];
 }
 
 export interface QuotaRequest {

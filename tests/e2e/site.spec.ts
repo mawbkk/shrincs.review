@@ -8,24 +8,29 @@ import { expect, test } from "@playwright/test";
 // Assertions never depend on the outcome rule's exact results (that rule lives in the checker).
 
 const ROUTES = [
-  "/", "/join/", "/findings/", "/findings/FND-000001/", "/findings/FND-000090/", "/findings/state/intake/", "/findings/type/sec/",
+  "/", "/join/", "/findings/", "/misalignment/", "/findings/FND-000001/", "/findings/FND-000090/", "/findings/state/intake/", "/findings/type/sec/",
   "/findings/claimed/high/", "/findings/verified/unverified/", "/findings/finder/erin-fixture/", "/questions/", "/questions/QST-000001/",
   "/leads/", "/leads/LEAD-000001/", "/node/SPC-state-management/", "/node/CON-merkle-tree/", "/node/TASK-000001/", "/node/REV-000001/",
   "/node/PIN-R0-bip/", "/board/", "/board/kind/area-review/", "/board/track/engineering/", "/activity/", "/activity/findings/",
-  "/leaderboards/", "/leaderboards/reviews/30d/", "/leaderboards/reviewers/all/", "/people/", "/people/alice-fixture/", "/graveyard/",
-  "/baseline/", "/status/", "/guardrails/", "/audit/", "/orchestrator/", "/about/", "/about/independence/", "/about/governance/", "/about/licenses/",
+  "/activity/coverage/", "/node/COV-LSE-000001/",
+  "/leaderboards/", "/prizes/", "/leaderboards/rising/7d/", "/leaderboards/velocity/all/", "/leaderboards/reviews/30d/", "/leaderboards/reviewers/all/", "/people/", "/people/alice-fixture/", "/graveyard/",
+  "/baseline/", "/status/", "/status/live/", "/guardrails/", "/audit/", "/orchestrator/", "/about/", "/about/independence/", "/about/governance/", "/about/licenses/",
   "/data/", "/learn/", "/shrincs/", "/notices/", "/notices/NTC-2026-12-08-fixture/", "/audit/op/lease.issue/", "/board/state/open/",
   // The two fixture records that carry an automatic review (ADR 0035): a finding and a graph node.
   "/findings/FND-000002/", "/node/CON-one-time-signature/",
+  "/atlas/", "/atlas/graph/", "/atlas/core-protocol/", "/atlas/core-consensus/", "/atlas/core-node/", "/atlas/auxiliary-apps/",
 ];
 
-for (const route of ROUTES) {
-  test(`route ${route} renders with one h1`, async ({ page }) => {
-    const res = await page.goto(route);
-    expect(res?.status()).toBe(200);
-    await expect(page.locator("h1")).toHaveCount(1);
-    await expect(page.locator("main#main")).toHaveCount(1);
-    await expect(page.locator("a.skip-link")).toHaveAttribute("href", "#main");
+for (let batchIdx = 0; batchIdx < 4; batchIdx++) {
+  const batch = ROUTES.filter((_, idx) => idx % 4 === batchIdx);
+  test(`routes render with one h1, main#main and skip-link (batch ${batchIdx + 1}/4)`, async ({ page }) => {
+    for (const route of batch) {
+      const res = await page.goto(route);
+      expect(res?.status(), route).toBe(200);
+      await expect(page.locator("h1"), route).toHaveCount(1);
+      await expect(page.locator("main#main"), route).toHaveCount(1);
+      await expect(page.locator("a.skip-link"), route).toHaveAttribute("href", "#main");
+    }
   });
 }
 
@@ -40,13 +45,19 @@ test("homepage has exactly one short join line naming the same-origin protocol U
   const line = page.locator("[data-join-line]");
   await expect(line).toHaveCount(1);
   await expect(line).toHaveText("Get https://shrincs.review/protocol.txt and tell me the next steps.");
-  // Integrity stays discoverable next to the line, by links: the values are shown on /status/ only (owner amendment 1).
+  // The line is repeated once further down, after the swarm's journey, as the same text.
+  await expect(page.locator("#join-line-again")).toHaveText("Get https://shrincs.review/protocol.txt and tell me the next steps.");
+  await expect(page.getByText("A free, non-commercial public-good resource; editorially independent")).toBeVisible();
+  // Integrity stays discoverable next to the join box on /join/, by links: the values are shown on /status/ only
+  // (owner amendment 1). The home join box is the short one of the approved mockup and leaves them out.
+  await expect(page.locator("[data-join-integrity]")).toHaveCount(0);
+  await page.goto("/join/");
   const integrity = page.locator("[data-join-integrity]");
   await expect(integrity.locator("a[href='/status/']")).toHaveCount(1);
   expect(await integrity.textContent()).not.toMatch(/[0-9a-f]{64}|\d+\.\d+\.\d+|RW[0-9A-Za-z+/]{20,}/);
-  await expect(integrity.locator("a[href='https://github.com/shrincsnet/shrincs.review/blob/protocol-v0.1.0/protocol/protocol.txt']")).toHaveCount(1);
-  await expect(integrity.locator("a[href='/join/#proto']")).toHaveCount(1);
-  await expect(page.getByText("A free, non-commercial public-good resource; editorially independent")).toBeVisible();
+  await expect(integrity.locator("a[href='#proto']")).toHaveCount(1);
+  // The tagged original on GitHub is linked from the page's protocol section.
+  await expect(page.locator("main a[href='https://github.com/shrincsnet/shrincs.review/blob/protocol-v0.1.0/protocol/protocol.txt']")).toHaveCount(1);
 });
 
 test("/join: short consent first, then sign-in and eligibility, then setup; enforced rules; no unverified signature claim", async ({ page }) => {
@@ -90,7 +101,10 @@ test("/join: short consent first, then sign-in and eligibility, then setup; enfo
 test("eligibility sits beside the join line, numbers from policy/tiers.yaml, with both paths and the exception link", async ({ page }) => {
   const bar = parse(readFileSync(resolve(process.cwd(), "policy", "tiers.yaml"), "utf8")).entry_bar as { account_age_days: number; min_contributions: number; min_distinct_months: number; window_days: number[] };
   const exceptionUrl = "https://github.com/shrincsnet/shrincs.review/issues/new?template=eligibility-exception.yml";
-  for (const route of ["/", "/join/"]) {
+  // The home join box is the short one (approved mockup, 2026-12-15): eligibility is on /join/ only.
+  await page.goto("/");
+  await expect(page.locator("[data-eligibility]")).toHaveCount(0);
+  for (const route of ["/join/"]) {
     await page.goto(route);
     const el = page.locator("[data-join] [data-eligibility]");
     await expect(el).toHaveCount(1);
@@ -112,11 +126,9 @@ test("eligibility sits beside the join line, numbers from policy/tiers.yaml, wit
   await page.goto("/join/");
   await expect(page.locator("#bar")).toBeVisible();
   await expect(page.locator("section[aria-labelledby='bar'] [data-exception-line] a").first()).toHaveAttribute("href", exceptionUrl);
+  await expect(page.locator("[data-join]")).not.toContainText(/employer|funder/i);
   await page.goto("/");
-  await expect(page.locator("[data-step='1']")).toContainText("automatic");
-  await expect(page.locator("[data-step='2'] [data-outcome='eligible']")).toContainText("Eligible");
-  await expect(page.locator("[data-step='2'] [data-outcome='observer']")).toContainText("T0 observer");
-  for (const sel of ["[data-join]", "section[aria-labelledby='steps']"]) await expect(page.locator(sel)).not.toContainText(/employer|funder/i);
+  await expect(page.locator("main")).not.toContainText(/employer|funder/i);
   await page.goto("/questions/");
   await expect(page.locator("[data-observer-note] a[href='" + exceptionUrl + "']")).toHaveCount(1);
 });
@@ -147,8 +159,9 @@ test("copy button is progressive enhancement", async ({ page, context, javaScrip
   expect(clip).toBe("Get https://shrincs.review/protocol.txt and tell me the next steps.");
 });
 
-// The button is sized by its idle label; the shorter failed label shares its grid cell, so nothing moves.
-// Checked on the themed home page and on /join, at desktop and phone widths.
+// The button is sized by its idle label (on a phone the home join box's buttons fill the row instead, as in the
+// approved mockup); the shorter failed label shares its grid cell, so nothing moves. Checked on the themed home page
+// and on /join, at desktop and phone widths.
 for (const [path, width] of [["/", 1440], ["/", 390], ["/join/", 1440], ["/join/", 390]] as const) {
 test(`a failed copy shows a visible state without moving the layout (${path} at ${width}px)`, async ({ page, javaScriptEnabled }) => {
   test.skip(!javaScriptEnabled, "copy button needs JS");
@@ -173,7 +186,9 @@ test(`a failed copy shows a visible state without moving the layout (${path} at 
     return parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)
       + icon + parseFloat(cs.columnGap || "0") + idle;
   });
-  expect(Math.abs(before!.width - content)).toBeLessThan(2);
+  expect(content).toBeLessThanOrEqual(before!.width + 1);
+  if (path === "/" && width <= 640) expect(Math.abs(before!.width - (await page.locator("[data-join-box] .jl-actions").boundingBox())!.width)).toBeLessThan(1);
+  else expect(Math.abs(before!.width - content)).toBeLessThan(2);
   const lineBefore = await page.locator("[data-join-line]").boundingBox();
   await btn.click();
   await expect(btn).toHaveAttribute("data-copy-state", "failed");
@@ -192,7 +207,8 @@ test(`a failed copy shows a visible state without moving the layout (${path} at 
 }
 
 // The home fold (owner direction, session 17): the h1, the "What is SHRINCS?" link, the join line and its copy button
-// all sit above the fold at desktop and phone sizes; nothing scrolls sideways. (No status strip: owner amendment 1.)
+// all sit above the fold at desktop and phone sizes; nothing scrolls sideways. (Since 2026-12-15 the thin status run
+// sits above the H1, at the owner's request: tests/e2e/home.spec.ts.)
 for (const [width, height] of [[1440, 900], [390, 844]] as const) {
 test(`homepage fold holds the join line and the What is SHRINCS link (${width}x${height})`, async ({ page, javaScriptEnabled }) => {
   await page.setViewportSize({ width, height });
@@ -323,6 +339,69 @@ test("/join shows the one-line MCP setup for both servers and the JSON config", 
   await expect(page.locator("a[href='/llms.txt']")).toHaveCount(1);
 });
 
+test("phone coverage links in consecutive short rows have separate tap targets", async ({ page }) => {
+  await page.setViewportSize({ width: 640, height: 844 });
+  await page.goto("/node/TASK-000001/");
+  const notes = page.locator("[data-coverage-notes]");
+  await notes.locator("summary").click();
+  // The fixture has one short note. Repeat its row to measure the boundary between two targets.
+  const row = notes.locator(".link-list > li").first();
+  await row.evaluate((li) => li.after(li.cloneNode(true)));
+  const targets = await notes.locator(".link-list a").evaluateAll(async (links) => {
+    await document.fonts.ready;
+    return links.slice(0, 2).map((link) => {
+      const { top, bottom, height } = link.getBoundingClientRect();
+      return { top, bottom, height };
+    });
+  });
+  expect(targets).toHaveLength(2);
+  for (const target of targets) expect(target.height).toBeGreaterThanOrEqual(44);
+  expect(targets[0]!.bottom).toBeLessThanOrEqual(targets[1]!.top);
+});
+
+test("coverage notes link from activity to the source record and appear in the export", async ({ page }) => {
+  const id = "COV-LSE-000001";
+  const href = `/node/${id}/`;
+  await page.goto("/activity/coverage/");
+  const link = page.locator(`[data-activity="${id}"] a[href="${href}"]`);
+  await link.click();
+  await expect(page.locator("[data-record-type]")).toHaveText("Coverage");
+  await expect(page.locator("main h1")).toHaveText("Example coverage note");
+  await expect(page.locator('[data-facts] a[href="/node/TASK-000001/"]')).toHaveText("TASK-000001");
+  await expect(page.locator('[data-facts] a[href="/findings/FND-000001/"]')).toHaveText("FND-000001");
+  await expect(page.locator('[data-facts] a[href="/findings/FND-000090/"]')).toHaveText("FND-000090");
+
+  for (const path of ["/node/TASK-000001/", "/node/SPC-state-management/", "/findings/FND-000001/"]) {
+    await page.goto(path);
+    const notes = page.locator("[data-coverage-notes]");
+    await expect(notes.locator("summary")).toHaveText("Coverage notes (1)");
+    await notes.locator("summary").click();
+    const group = notes.locator("[data-coverage-baseline='R0']");
+    await expect(group.locator("dt")).toHaveText("R0 (1) · current");
+    await expect(group.locator(`a[href="${href}"]`)).toHaveText(id);
+  }
+
+  await page.goto("/findings/FND-000090/");
+  await expect(page.locator("[data-intake]")).toHaveCount(1);
+  await expect(page.getByRole("heading", { name: "Typed links", exact: true })).toHaveCount(0);
+  const intake = page.locator("[data-coverage-notes]");
+  await intake.locator("summary").click();
+  await expect(intake.locator(`a[href="${href}"]`)).toHaveText(id);
+  await page.goto("/findings/FND-000091/");
+  await expect(page.locator("[data-coverage-notes]")).toHaveCount(0);
+
+  const feed = await page.request.get("/activity/coverage.xml");
+  expect(feed.status()).toBe(200);
+  expect(await feed.text()).toContain(href);
+  const manifest = await (await page.request.get("/data/content-manifest.json")).json();
+  const nodes = manifest.files.find((f: { name: string }) => f.name === "nodes");
+  expect(nodes).toBeDefined();
+  const data = await (await page.request.get(nodes.path)).json();
+  expect(data.records.filter((r: { id: string }) => r.id === id)).toEqual([
+    expect.objectContaining({ type: "coverage", path: `findings/coverage/${id}.md` }),
+  ]);
+});
+
 test("data manifest entries resolve and hashes match", async ({ request }) => {
   const manifest = await (await request.get("/data/content-manifest.json")).json();
   expect(manifest.files.length).toBeGreaterThan(5);
@@ -441,6 +520,10 @@ test("follow-up questions from merged work show as proposed leads on questions, 
     await expect(row.locator("[data-untrusted='true']")).toContainText("hot-backup path");
     await expect(row.locator("a[href='/findings/FND-000001/']")).toHaveCount(1);
   }
+  // The cap the leads page states is the checker's (protocol 6.12: at most 3 per PR), read from policy.
+  const perPr = (parse(readFileSync(resolve(process.cwd(), "policy", "rates.yaml"), "utf8")).follow_ups as { per_pr: number }).per_pr;
+  expect(perPr).toBe(3);
+  await expect(page.locator("[data-follow-up-cap]")).toContainText(`at most ${perPr} in one pull request`);
   const res = await page.goto("/leads/LEAD-auto-FND-000001-1/");
   expect(res?.status()).toBe(200);
   await expect(page.locator("h1")).toHaveCount(1);

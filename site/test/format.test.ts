@@ -1,6 +1,6 @@
 // Text helpers used by every page (site/src/lib/format.ts): plurals and UTC timestamps (UX audit items 5 and 7).
 import { describe, expect, it } from "vitest";
-import { noun, plural, utc } from "../src/lib/format.ts";
+import { lineParts, noun, num, plural, utc } from "../src/lib/format.ts";
 
 describe("plural", () => {
   it("uses the singular for exactly one", () => {
@@ -10,6 +10,11 @@ describe("plural", () => {
     expect(plural(2, "active lease")).toBe("2 active leases");
     expect(plural(0, "active lease")).toBe("0 active leases");
     expect(plural(771, "free task slot")).toBe("771 free task slots");
+  });
+  it("prints counts of a thousand or more with separators, as the homepage does", () => {
+    expect(plural(1600, "finding")).toBe("1,600 findings");
+    expect(plural(66178, "slot")).toBe("66,178 slots");
+    expect(num(23649)).toBe("23,649");
   });
   it("takes an irregular plural", () => {
     expect(plural(1, "entry", "entries")).toBe("1 entry");
@@ -46,5 +51,16 @@ describe("utc", () => {
   });
   it("never shows milliseconds or the raw T separator", () => {
     for (const v of ["2026-12-11T04:57:27.981Z", "2026-06-01T00:00:00.000Z"]) expect(utc(v).text).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$/);
+  });
+});
+
+describe("lineParts", () => {
+  it("cuts a copy line after the :// of an address and after each later slash, and the parts join back exactly", () => {
+    const line = "Get https://shrincs.review/results.txt and help me read the results of the SHRINCS review.";
+    expect(lineParts(line)).toEqual(["Get https://", "shrincs.review/", "results.txt and help me read the results of the SHRINCS review."]);
+    expect(lineParts(line).join("")).toBe(line);
+  });
+  it("leaves a line with no address whole", () => {
+    expect(lineParts("no address here")).toEqual(["no address here"]);
   });
 });

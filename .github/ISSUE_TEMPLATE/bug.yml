@@ -1,5 +1,5 @@
 name: Platform bug (non-security)
-description: A bug in the shrincs.review website, Task API, checker or automation (01 §7.3). Not for SHRINCS findings or security flaws.
+description: Report a bug in the shrincs.review website, API, MCP server, checker, or automated checks (not SHRINCS findings or security bugs—see SECURITY.md).
 title: "bug: <component>: <summary>"
 labels: ["kind:platform", "bug"]
 body:

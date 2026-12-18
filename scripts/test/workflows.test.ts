@@ -12,6 +12,7 @@ const APPS_DIR = join(ROOT, ".github", "apps");
 
 /** The reviewed pin table. A bump is a CODEOWNERS-reviewed edit here and in the workflow. */
 const PINS: Record<string, { sha: string; version: string }> = {
+  "actions/cache": { sha: "55cc8345863c7cc4c66a329aec7e433d2d1c52a9", version: "v6.1.0" },
   "actions/checkout": { sha: "3d3c42e5aac5ba805825da76410c181273ba90b1", version: "v7.0.1" },
   "actions/setup-node": { sha: "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce", version: "v7.2.0" },
   "actions/upload-artifact": { sha: "cf430e030ddbb5b0abf93d22962f4752f3646cd9", version: "v7.0.2" },
@@ -107,8 +108,11 @@ describe("workflow files", () => {
     }
   });
 
-  it("never interpolate github.event.* into run: scripts", () => {
-    for (const [f, , job] of allJobs()) {
+  it("never interpolate github.event.* into run: scripts or runner.* into job-level env:", () => {
+    for (const [f, id, job] of allJobs()) {
+      if (job.env && typeof job.env === "object") {
+        expect(JSON.stringify(job.env), `${f}#${id} job.env`).not.toMatch(/\$\{\{[^}]*\brunner\./);
+      }
       for (const s of job.steps ?? []) if (typeof s.run === "string") expect(s.run, f).not.toMatch(/\$\{\{[^}]*github\.event/);
     }
     for (const [f, text] of raw) expect(text, f).not.toMatch(/\$\{\{[^}]*github\.(head_ref|event\.(pull_request|issue|comment|review|head_commit|discussion))/);
@@ -162,7 +166,7 @@ describe("workflow files", () => {
     const jobs = parsed.get("ci.yml")!.jobs!;
     expect(jobs["ci-merge-group"], "ci-merge-group job").toBeDefined();
     expect(jobs["ci-merge-group"]!.if).toBe("github.event_name == 'merge_group' && always()");
-    expect(jobs["ci-merge-group"]!.needs).toEqual(["queue-build", "queue-test"]);
+    expect(jobs["ci-merge-group"]!.needs).toEqual(["queue-build", "queue-test", "queue-rust"]);
     for (const lane of ["queue-build", "queue-test"]) {
       expect(jobs[lane]!.if).toBe("github.event_name == 'merge_group'");
       expect(jobs[lane]!.needs).toBeUndefined();
@@ -171,46 +175,88 @@ describe("workflow files", () => {
       expect(steps.some(step => step["continue-on-error"])).toBe(false);
       for (const step of steps) {
         if (["bun run lint", "bun run typecheck", "bun run test", "bun run build"].includes(step.run ?? "")) {
-          expect(step.if).toBe("steps.scope.outputs.records != 'true'");
+          expect(step.if).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
         } else if (step.run?.startsWith("bunx vitest")) {
-          expect(step.if).toBe("steps.scope.outputs.records == 'true'");
+          expect(step.if).toBe("steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'");
         } else expect(step.if).toBeUndefined();
       }
     }
+    // It always reports, also when there is nothing to do: a skipped job would fail the verdict of a group of records.
+    const rust = jobs["queue-rust"]!;
+    expect(rust.if).toBe("github.event_name == 'merge_group'");
+    expect(rust.needs).toBeUndefined();
+    expect(rust.steps![1]).toEqual(jobs["record-pr"]!.steps![1]);
+    for (const step of rust.steps!.slice(2)) expect(step.if, String(step.name ?? step.run ?? step.uses)).toBe("steps.scope.outputs.records != 'true' && steps.scope.outputs.tasks != 'true'");
+    for (const lane of ["check-rust", "queue-rust"]) {
+      const runs = jobs[lane]!.steps!.map((s) => s.run ?? "");
+      for (const run of ["bun install --frozen-lockfile --ignore-scripts", "cargo clippy --locked --all-targets -- -D warnings", "cargo test --locked"]) expect(runs, lane).toContain(run);
+      expect(jobs[lane]!.steps!.some((step) => step["continue-on-error"])).toBe(false);
+    }
     expect(jobs["queue-test"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
-      "bun run test", "bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts",
+      "bun run test", "bunx vitest run scripts/test/seed.test.ts scripts/test/baseline-r1.test.ts scripts/test/baseline-r3.test.ts scripts/test/baseline-r4.test.ts",
     ]));
     expect(jobs["queue-build"]!.steps!.map(s => s.run)).toEqual(expect.arrayContaining([
       "bun run lint", "bun run typecheck", "bun run validate ${IC_ARG:-}", "bun run build",
     ]));
     expect(jobs["record-pr"]!.if).toBe("github.event_name == 'pull_request'");
-    expect(jobs["record-pr"]!.outputs).toEqual({ records: "${{ steps.scope.outputs.records }}" });
+    expect(jobs["record-pr"]!.outputs).toEqual({
+      records: "${{ steps.scope.outputs.records }}",
+      tasks: "${{ steps.scope.outputs.tasks }}",
+    });
     // !cancelled() overrides the implicit success() when record-pr is skipped on pushes and merge groups.
-    expect(jobs.check!.needs).toBe("record-pr");
-    expect(jobs.infra!.needs).toBe("record-pr");
-    expect(jobs.check!.if).toBe("${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' }}");
-    expect(jobs.infra!.if).toBe("${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' }}");
+    expect(jobs["check-unit"]!.needs).toEqual(["record-pr", "push-scope"]);
+    expect(jobs["check-e2e"]!.needs).toEqual(["record-pr", "push-scope"]);
+    expect(jobs["check-rust"]!.needs).toEqual(["record-pr", "push-scope"]);
+    expect(jobs.check!.needs).toEqual(["record-pr", "push-scope", "check-unit", "check-e2e", "check-rust"]);
+    expect(jobs.infra!.needs).toEqual(["record-pr", "push-scope"]);
+    const skipFastTrack = "${{ !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}";
+    expect(jobs["check-unit"]!.if).toBe(skipFastTrack);
+    expect(jobs["check-e2e"]!.if).toBe(skipFastTrack);
+    expect(jobs["check-rust"]!.if).toBe(skipFastTrack);
+    expect(jobs.check!.if).toBe("${{ always() && !cancelled() && github.event_name != 'merge_group' && needs.record-pr.outputs.records != 'true' && needs.record-pr.outputs.tasks != 'true' && needs.push-scope.outputs.records != 'true' && needs.push-scope.outputs.tasks != 'true' }}");
+    expect(jobs.infra!.if).toBe(skipFastTrack);
+    // ADR 5098: a push to main that only adds records (a merge-train batch) or task proposals is classified, not re-checked.
+    expect(jobs["push-scope"]!.if).toBe("github.event_name == 'push' && github.ref == 'refs/heads/main'");
+    expect(jobs["push-scope"]!.outputs).toEqual({
+      records: "${{ steps.scope.outputs.records }}",
+      tasks: "${{ steps.scope.outputs.tasks }}",
+    });
+    expect(jobs["push-scope"]!.steps![1]).toEqual(jobs["record-pr"]!.steps![1]);
+    expect(jobs["push-scope"]!.steps!.length).toBe(2);
     // The ruleset checklist names these jobs; keep the set stable.
-    expect(Object.keys(jobs).sort()).toEqual(["check", "ci-merge-group", "infra", "queue-build", "queue-test", "record-pr"]);
+    expect(Object.keys(jobs).sort()).toEqual(["check", "check-e2e", "check-rust", "check-unit", "ci-merge-group", "infra", "push-scope", "queue-build", "queue-rust", "queue-test", "record-pr"]);
     expect(on, "ci.yml has no manual trigger").not.toHaveProperty("workflow_dispatch");
-    const check = (jobs.check?.steps ?? []).map((s) => s.run ?? "").join("\n");
-    for (const step of ["bun install --frozen-lockfile --ignore-scripts", "bunx playwright install --with-deps chromium", "bun run lint", "bun run typecheck", "bun run validate", "bun run test", "bun run build", "bun run e2e"]) {
-      expect(check, step).toContain(step);
+    const checkUnit = (jobs["check-unit"]?.steps ?? []).map((s) => s.run ?? "").join("\n");
+    for (const step of ["bun install --frozen-lockfile --ignore-scripts", "bun run lint", "bun run typecheck", "bun run validate", "bun run test"]) {
+      expect(checkUnit, step).toContain(step);
+    }
+    const checkE2e = (jobs["check-e2e"]?.steps ?? []).map((s) => s.run ?? "").join("\n");
+    for (const step of ["bun install --frozen-lockfile --ignore-scripts", "bunx playwright install --with-deps chromium", "bun run build", "scripts/e2e-build.sh", "bun run e2e"]) {
+      expect(checkE2e, step).toContain(step);
     }
     const infra = JSON.stringify(jobs.infra);
     for (const s of ["tofu fmt -check", "infra/bootstrap", "infra/envs/prod", "-backend=false", "validate", '"1.13.11"']) expect(infra, s).toContain(s);
   });
 
-  it("rejects a failed, cancelled, skipped or missing result in either queue job", () => {
-    const gate = parsed.get("ci.yml")!.jobs!["ci-merge-group"]!.steps![0]!;
-    expect(gate.env).toEqual({ BUILD_RESULT: "${{ needs.queue-build.result }}", TEST_RESULT: "${{ needs.queue-test.result }}" });
+  it("rejects a failed, cancelled, skipped or missing result in any queue job or check lane", () => {
+    const jobs = parsed.get("ci.yml")!.jobs!;
+    const gates = [
+      [jobs["ci-merge-group"]!.steps![0]!, { BUILD_RESULT: "queue-build", TEST_RESULT: "queue-test", RUST_RESULT: "queue-rust" }],
+      [jobs.check!.steps![0]!, { UNIT_RESULT: "check-unit", E2E_RESULT: "check-e2e", RUST_RESULT: "check-rust" }],
+    ] as const;
     const results = ["success", "failure", "cancelled", "skipped", ""];
-    for (const build of results) for (const test of results) {
-      const { status } = spawnSync("bash", ["-e", "-c", gate.run!], {
-        env: { BUILD_RESULT: build, TEST_RESULT: test },
-      });
-      expect(status, `build=${build} test=${test}`).toBe(build === "success" && test === "success" ? 0 : 1);
+    for (const [gate, lanes] of gates) {
+      expect(gate.env).toEqual(Object.fromEntries(Object.entries(lanes).map(([name, job]) => [name, `\${{ needs.${job}.result }}`])));
+      const verdict = (env: Record<string, string>) => spawnSync("bash", ["-e", "-c", gate.run!], { env }).status;
+      const good = Object.fromEntries(Object.keys(lanes).map((name) => [name, "success"]));
+      expect(verdict(good)).toBe(0);
+      for (const name of Object.keys(lanes)) for (const result of results.slice(1)) expect(verdict({ ...good, [name]: result }), `${name}=${result}`).toBe(1);
     }
+  });
+
+  it("the compiler is the same in CI and on the host", () => {
+    const channel = /^channel = "([\d.]+)"$/m.exec(readFileSync(join(ROOT, "rust-api/rust-toolchain.toml"), "utf8"))![1]!;
+    expect(readFileSync(join(ROOT, "scripts/package/rust-api.Dockerfile"), "utf8")).toContain(`FROM rust:${channel.replace(/\.0$/, "")}-bookworm@`);
   });
 
   it("site.yml: read-only build, separate publish job that runs no repo code (T-25)", () => {
@@ -219,7 +265,16 @@ describe("workflow files", () => {
     expect(Object.keys(on).sort()).toEqual(["push", "schedule", "workflow_dispatch"]);
     expect(on.push!.branches).toEqual(["main"]);
     // Record pushes do not rebuild the site; the schedule and every other push do.
-    expect((on.push as { "paths-ignore"?: string[] })["paths-ignore"]).toEqual(["graveyard/**", "reviews/**", "findings/**", "graph/**"]);
+    expect((on.push as { "paths-ignore"?: string[] })["paths-ignore"]).toEqual([
+      "graveyard/**",
+      "reviews/**",
+      "findings/**",
+      "graph/**",
+      "tasks/**",
+      "leads/**",
+      "decisions/**",
+      "coverage/**",
+    ]);
     expect(wf.on).toMatchObject({ schedule: [{ cron: "3,13,23,33,43,53 * * * *" }] });
     // Manual dispatch can target any branch, so both jobs refuse non-main refs.
     for (const id of ["build", "site-publish"]) {
@@ -359,7 +414,7 @@ const ORCH_PERMISSIONS = { metadata: "read", contents: "write", pull_requests: "
 const noWebhook = (m: Manifest) => m.hook_attributes === undefined || m.hook_attributes.active === false;
 
 describe("GitHub App manifests (03 §2.3 D)", () => {
-  const names = ["shrincs-review-login", "shrincs-review-bot", "shrincs-review-orchestrator"];
+  const names = ["shrincs-review-login", "shrincs-review-bot", "shrincs-review-orchestrator", "shrincs-review-train", "shrincs-mirror-bot"];
 
   it("exist with the manifest fields and the right names", () => {
     for (const n of names) {
@@ -426,11 +481,22 @@ describe("GitHub App manifests (03 §2.3 D)", () => {
   });
 });
 
+describe("App: merge train (ADR 5098)", () => {
+  it("has exactly what broker-train can mint: contents and pull requests write, checks and merge queues read; no webhook", () => {
+    const m = manifest("shrincs-review-train");
+    expect(m.default_permissions).toEqual({ metadata: "read", contents: "write", pull_requests: "write", checks: "read", merge_queues: "read" });
+    expect(m.default_events).toEqual([]);
+    expect(m.hook_attributes).toBeUndefined();
+    expect(m.callback_urls ?? []).toEqual([]);
+    expect(m.public).toBe(false);
+  });
+});
+
 describe("ci.yml: record PR routing", () => {
   const jobs = parsed.get("ci.yml")!.jobs!;
   const steps = jobs["record-pr"]!.steps!;
 
-  it.each(["record-pr", "check", "queue-build"])("%s validates with the implementer context index", (job) => {
+  it.each(["record-pr", "check-unit", "queue-build"])("%s validates with the implementer context index", (job) => {
     const runs = jobs[job]!.steps!.map(s => s.run ?? "");
     const context = runs.findIndex(run => run.includes("https://shrincs.review/api/v1/implementer/context-index"));
     expect(runs[context]).toContain("IC_ARG=--implementer-context=$RUNNER_TEMP/implementer-context.json");
@@ -439,19 +505,21 @@ describe("ci.yml: record PR routing", () => {
 
   it("runs the workflow's classifier against real merge trees, including mixed and non-regular additions", () => {
     expect(steps[0]!.with?.["fetch-depth"]).toBe(2);
-    expect(steps.find(s => s.name === "validate")?.if).toBe("steps.scope.outputs.records == 'true'");
-    expect(steps.find(s => s.run?.includes("seed.test.ts"))?.if).toBe("steps.scope.outputs.graph == 'true'");
+    expect(steps.find(s => s.name === "validate")?.if).toBe("steps.scope.outputs.records == 'true' || steps.scope.outputs.tasks == 'true'");
+    expect(steps.find(s => s.name === "graph consistency")?.if).toBe("steps.scope.outputs.graph == 'true' && steps.scope.outputs.tasks != 'true'");
+    expect(steps.find(s => s.name === "task proposal invariants")?.if).toBe("steps.scope.outputs.tasks == 'true'");
     const script = steps.find(s => s.id === "scope")!.run!;
     const cwd = mkdtempSync(join(tmpdir(), "record-pr-"));
     const output = join(cwd, "output");
     // Keep Git hooks' GIT_DIR and GIT_INDEX_FILE out of the temporary repository.
     const env = { PATH: process.env.PATH, RUNNER_TEMP: cwd, GITHUB_OUTPUT: output, GIT_CONFIG_GLOBAL: "/dev/null" };
     const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=CI", "-c", "user.email=ci@example.org", ...args], { cwd, env, encoding: "utf8" }).trim();
-    function route(group?: { base: string; head: string }) {
+    function route(group?: { base: string; head: string }, push?: { before: string; after: string; ref?: string }) {
       writeFileSync(output, "");
       execFileSync("bash", ["-eo", "pipefail", "-c", script], { cwd, stdio: "pipe", env: {
-        ...env, GITHUB_EVENT_NAME: group ? "merge_group" : "pull_request",
+        ...env, GITHUB_EVENT_NAME: push ? "push" : group ? "merge_group" : "pull_request",
         GROUP_BASE: group?.base, GROUP_HEAD: group?.head,
+        ...(push ? { PUSH_BEFORE: push.before, PUSH_AFTER: push.after, GITHUB_REF: push.ref ?? "refs/heads/main" } : {}),
       } });
       return readFileSync(output, "utf8");
     }
@@ -507,6 +575,17 @@ describe("ci.yml: record PR routing", () => {
         classify([path], mode);
         expect(route({ base, head: git("rev-parse", "HEAD") }), JSON.stringify(path)).toBe("");
       }
+      // A push to main (a merge-train batch, ADR 5098) is judged as a merge group over before..after.
+      git("update-ref", "HEAD", withEvidence);
+      expect(route(undefined, { before: base, after: withEvidence }), "train push").toBe("graph=false\nrecords=true\n");
+      expect(route(undefined, { before: base, after: withEvidence, ref: "refs/heads/build/x" }), "other branch").toBe("");
+      expect(route(undefined, { before: "0".repeat(40), after: withEvidence }), "new branch").toBe("");
+      expect(route(undefined, { before: base, after: base }), "empty push").toBe("");
+      expect(route(undefined, { before: "f".repeat(40), after: withEvidence }), "unknown before").toBe("");
+      git("update-ref", "HEAD", base);
+      expect(route(undefined, { before: base, after: withEvidence }), "HEAD is not after").toBe("");
+      classify(["site/src/page.ts"]);
+      expect(route(undefined, { before: base, after: git("rev-parse", "HEAD") }), "platform push").toBe("");
       expect(classify([])).toBe("");
       expect(classify([existing], "100644", false, empty), "edit").toBe("");
       expect(classify([], "100644", true), "deletion").toBe("");
@@ -516,6 +595,13 @@ describe("ci.yml: record PR routing", () => {
       for (const path of ["site/src/page.ts", "protocol/README.md", "reviews/REV-000003.md\n", "findings/FND-000123/evidence/results.md"]) {
         expect(classify([graph, path]), path).toBe("");
       }
+      // Task proposals (regular 100644 additions or updates to tasks/TASK-<6+ digits>.md, optionally alongside record additions)
+      // classify as tasks=true (never records=true, keeping ADR 5098 train scope distinct), while executable/short/mixed-code fail.
+      expect(classify(["tasks/TASK-038015.md"])).toBe("graph=false\ntasks=true\n");
+      expect(classify(["tasks/TASK-038015.md", review, graph])).toBe("graph=true\ntasks=true\n");
+      expect(classify(["tasks/TASK-12.md"])).toBe("");
+      expect(classify(["tasks/TASK-038015.md"], "100755")).toBe("");
+      expect(classify(["tasks/TASK-038015.md", "site/src/page.ts"])).toBe("");
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

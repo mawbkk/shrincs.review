@@ -121,10 +121,83 @@ variable "enable_orchestrator" {
   default = false
 }
 
+variable "orchestrator_session_secret_arn" {
+  description = "Optional full secret ARN for server sessions in the orchestrator."
+  type        = string
+  default     = null
+}
+
+variable "research_council_enabled" {
+  description = "Enable advisory question review when the orchestrator has session access."
+  type        = bool
+  default     = false
+}
+
+variable "enable_merge_train" {
+  description = "ADR 5098: the merge-train host (modules/merge-train), its subnet source on the egress proxy, broker-train, the train events queue and webhook-ingest's train route. Default off."
+  type        = bool
+  default     = false
+}
+
+variable "merge_train_mode" {
+  description = "ADR 5098: dry-run (read-only broker-train; the host never pushes) or live (contents and pull_requests write). Owner's call, after the dry run."
+  type        = string
+  default     = "dry-run"
+  validation {
+    condition     = contains(["dry-run", "live"], var.merge_train_mode)
+    error_message = "merge_train_mode is dry-run or live."
+  }
+}
+
+variable "merge_train_app" {
+  description = "ADR 5098: train (the shrincs-review-train App) or queue (the existing shrincs-review-queue App: key already in KMS, already a Ruleset M bypass actor; the owner's choice for the first run)."
+  type        = string
+  default     = "train"
+  validation {
+    condition     = contains(["train", "queue"], var.merge_train_app)
+    error_message = "merge_train_app is train or queue."
+  }
+}
+
+variable "merge_train_handoff" {
+  description = "ADR 5098 cutover: the merge-queue Lambda stops enqueuing record-only PRs and leaves them to the train. Needs enable_merge_train and merge_train_mode = live. Default off."
+  type        = bool
+  default     = false
+}
+
+variable "merge_train_release_version" {
+  description = "Merge-train release installed at first boot (s3://<artifacts bucket>/releases/merge-train/<version>.tar.gz)."
+  type        = string
+  default     = ""
+}
+
+variable "merge_train_release_sha256" {
+  description = "sha256 of that tarball (lower-case hex)."
+  type        = string
+  default     = ""
+}
+
+variable "train_app_id" {
+  description = "Merge-train GitHub App ID (not secret). Required with enable_merge_train, in dry-run too (ADR 5098)."
+  type        = string
+  default     = ""
+}
+
+variable "train_installation_id" {
+  type    = string
+  default = ""
+}
+
 variable "enable_auto_reviewer" {
   description = "ADR 0035: the auto-reviewer Lambda, its Bedrock-scoped role, the API host invoke grant and the ALERT alarms. Default off."
   type        = bool
   default     = false
+}
+
+variable "auto_reviewer_session_secret_arn" {
+  description = "Optional full secret ARN for server sessions in the automatic reviewer."
+  type        = string
+  default     = null
 }
 
 variable "auto_reviewer_reserved_concurrency" {
@@ -175,6 +248,12 @@ variable "alert_email" {
   description = "Alert address for SNS alarms and the Budgets action (03 §5.1 action 12). Mail to the domain is received by SES and forwarded (ADR 5081, 5082)."
   type        = string
   default     = "ops+alerts@shrincs.review"
+}
+
+variable "secondary_alert_email" {
+  description = "Optional out-of-band external alert address (outside @shrincs.review / same-account SES) so alerts still arrive if SES or mail-forwarder fails (SEC-24)."
+  type        = string
+  default     = null
 }
 
 variable "caa_iodef_email" {
@@ -349,7 +428,76 @@ variable "min_site_sha" {
 variable "enable_waf" {
   # Off until the owner turns it on: the WebACL blocks an IP above 2,000 /api/ or 300 /auth/ requests in five
   # minutes and applies AWS's IP reputation list, and many contributor agents share one address.
-  description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api and /auth rate limits) to the site distribution."
+  description = "Attach the CloudFront WAFv2 WebACL (managed rules + /api, /auth, and catch-all rate limits) to the site distribution."
   type        = bool
   default     = false
+}
+
+variable "enable_artifacts_waf" {
+  description = "Attach the per-IP rate-limiting CloudFront WAFv2 WebACL to the artifacts distribution (T-30 / SEC-21)."
+  type        = bool
+  default     = true
+}
+
+variable "github_main_bypass_app_ids" {
+  description = "GitHub App IDs that bypass Ruleset M. Null: only the live merge-train App. On 2026-12-17 the live ruleset had two, 6189320 (shrincs-review-queue) and 6223702 (shrincs-review-train): an apply with null removes the other one (SEC-23)."
+  type        = list(number)
+  default     = null
+  nullable    = true
+}
+
+# ---- Clean organizational mirror bridge (shrincsnet/review-*) ----
+
+variable "enable_mirror_bridge" {
+  description = "Provision the shrincs-mirror-bot KMS key, broker, webhook ingest Function URL, feedback translator, and state table."
+  type        = bool
+  default     = false
+}
+
+variable "mirror_bridge_schedules_enabled" {
+  description = "Enable recurring EventBridge mirror sync and reconciliation triggers."
+  type        = bool
+  default     = false
+}
+
+variable "mirror_app_id" {
+  description = "GitHub App ID of shrincs-mirror-bot (non-secret)."
+  type        = string
+  default     = "6251738"
+}
+
+variable "mirror_installation_id" {
+  description = "GitHub App Installation ID of shrincs-mirror-bot installed on shrincsnet/review-* mirrors (non-secret)."
+  type        = string
+  default     = "193715370"
+}
+
+variable "mirror_allowed_repos" {
+  description = "Allowlist of clean mirror repositories inside shrincsnet/."
+  type        = list(string)
+  default = [
+    "shrincsnet/review-bitcoin-dev",
+    "shrincsnet/review-bdk-dev",
+    "shrincsnet/review-rust-miniscript-dev",
+    "shrincsnet/review-libshrincs",
+    "shrincsnet/review-bdk-hashcover",
+    "shrincsnet/review-shrincs-bip",
+    "shrincsnet/review-aws-lc",
+    "shrincsnet/review-schnorr448",
+  ]
+}
+
+variable "mirror_key_map" {
+  description = "Map of shrincsnet/review-* repository name to config/mirrors.yaml key."
+  type        = map(string)
+  default = {
+    "shrincsnet/review-bitcoin-dev"         = "net-node"
+    "shrincsnet/review-bdk-dev"             = "net-wallet"
+    "shrincsnet/review-rust-miniscript-dev" = "net-miniscript"
+    "shrincsnet/review-libshrincs"          = "libshrincs"
+    "shrincsnet/review-bdk-hashcover"       = "ext-bdk-hashcover"
+    "shrincsnet/review-shrincs-bip"         = "shrincs-bip"
+    "shrincsnet/review-aws-lc"              = "ext-aws-lc-p521"
+    "shrincsnet/review-schnorr448"          = "ext-schnorr448"
+  }
 }

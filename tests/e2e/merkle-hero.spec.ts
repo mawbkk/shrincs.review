@@ -5,11 +5,20 @@ import { expect, test, type Page } from "@playwright/test";
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'";
 const STATIC = "AUTH PATH · depth 4 · 4 sibling hashes";
 
+// Let withCsp finish fetching and fulfilling responses before teardown disposes them.
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 async function withCsp(page: Page) {
   const problems: string[] = [];
   page.on("console", (m) => { if (m.type() === "error") problems.push(m.text()); });
   page.on("pageerror", (e) => problems.push(String(e)));
   await page.route("**/*", async (route) => {
+    if (new URL(route.request().url()).pathname.startsWith("/api/")) {
+      await route.fulfill({ status: 204, body: "" });
+      return;
+    }
     const res = await route.fetch();
     const headers = { ...res.headers() };
     if ((headers["content-type"] ?? "").includes("text/html")) headers["content-security-policy"] = CSP;
@@ -178,7 +187,9 @@ test("the timer stops while the figure is scrolled out of view", async ({ page, 
 test("on a phone the figure starts below the fold: the animation waits until it is scrolled to", async ({ page, javaScriptEnabled }) => {
   test.skip(!javaScriptEnabled, "needs JS");
   await page.emulateMedia({ reducedMotion: "no-preference" });
-  await page.setViewportSize({ width: 390, height: 844 });
+  // A phone's first screen with the browser's toolbars showing: at 390x844 the figure's title row just reaches the
+  // bottom edge (approved home mockup, 2026-12-15), so the animation would start at once there.
+  await page.setViewportSize({ width: 390, height: 664 });
   await page.clock.install();
   await page.goto("/");
   const fig = page.locator("[data-merkle-hero]");

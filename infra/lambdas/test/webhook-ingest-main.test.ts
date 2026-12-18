@@ -15,7 +15,7 @@ const NOW = new Date("2026-12-10T12:00:00Z");
 const REPO = "shrincsnet/shrincs.review";
 
 const env = {
-  WEBHOOK_SECRET_ARN: "arn:webhook", AUDIT_BUCKET: "audit-bucket", JOB_QUEUE_URL: "https://sqs/jobs", ORCHESTRATOR_QUEUE_URL: "https://sqs/orch",
+  WEBHOOK_SECRET_ARN: "arn:webhook", AUDIT_BUCKET: "audit-bucket", JOB_QUEUE_URL: "https://sqs/jobs", ORCHESTRATOR_QUEUE_URL: "https://sqs/orch", TRAIN_QUEUE_URL: "https://sqs/train",
   HYGIENE_FUNCTION_NAME: "shrincs-review-hygiene", MERGE_QUEUE_FUNCTION_NAME: "shrincs-review-merge-queue", SITE_DEPLOYER_FUNCTION_NAME: "shrincs-review-site-deployer",
   TASK_API_BASE: "https://staging.shrincs.test", INTERNAL_HMAC_SECRET_ARN: "arn:hmac", CONTENT_REPO: REPO, PLATFORM_REPO: REPO, AWS_REGION: "us-east-1",
 };
@@ -90,6 +90,20 @@ describe("webhook-ingest main", () => {
   });
 
 
+  it("invokes hygiene for manual issue opened/edited events but not other issue actions", async () => {
+    const issuePayload = (action: string) => ({
+      action, repository, sender: { id: 7, login: "alice" },
+      issue: { number: 42, title: "bug: api: broken gate", body: "### Component\n\napi", labels: [], user: { id: 7, login: "alice", type: "User" } },
+    });
+    const w = world();
+    expect((await w.h(event("issues", issuePayload("opened"), "d-issue-open"))).statusCode).toBe(202);
+    expect((await w.h(event("issues", issuePayload("edited"), "d-issue-edit"))).statusCode).toBe(202);
+    expect((await w.h(event("issues", issuePayload("labeled"), "d-issue-label"))).statusCode).toBe(202);
+    expect(w.invoker.calls.map((c) => c.name)).toEqual([env.HYGIENE_FUNCTION_NAME, env.HYGIENE_FUNCTION_NAME]);
+    expect(w.invoker.calls.map((c) => (c.payload as { kind: string }).kind)).toEqual(["issues.opened", "issues.edited"]);
+    expect((w.invoker.calls[0]!.payload as { issue: { number: number; title: string } }).issue).toMatchObject({ number: 42, title: "bug: api: broken gate" });
+  });
+
   it("merged PR reaches the API as pr.merged", async () => {
     const w = world();
     await w.h(event("pull_request", pr("closed", { merged: true }), "d-close-1"));
@@ -106,7 +120,7 @@ describe("webhook-ingest main", () => {
     expect(bad.statusCode).toBe(401);
     expect(w.store.objects.has("audit-bucket/audit/d-bad")).toBe(false);
     expect(w.logs).toStrictEqual([
-      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes: ["hygiene", "api", "jobs"] } },
+      { level: "info", msg: "webhook", fields: { outcome: "accepted", routes: ["hygiene", "api", "jobs", "train"] } },
       { level: "info", msg: "webhook", fields: { outcome: "duplicate", routes: undefined } },
       { level: "info", msg: "webhook", fields: { outcome: "bad-signature", routes: undefined } },
     ]);
@@ -176,9 +190,15 @@ describe("webhook-ingest main", () => {
     expect(down.f.requests.length).toBe(3); // idempotent call, two retries
   });
 
-  it("invokes merge-queue on completed checks and site-deployer on a successful site workflow run on main", async () => {
+  it("invokes merge-queue only on successful Actions PR check suites, and site-deployer on a successful site workflow run on main", async () => {
     const w = world();
-    await w.h(event("check_suite", { action: "completed", repository, check_suite: { head_sha: "c".repeat(40), status: "completed", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] } }, "d-cs"));
+    const suite = { head_sha: "c".repeat(40), head_branch: "m/fix-1", status: "completed", conclusion: "success", app: { slug: "github-actions" }, pull_requests: [{ number: 12 }] };
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: suite }, "d-cs"));
+    // Non-PR suites (main pushes, merge groups) and failed/foreign suites cannot enqueue a PR.
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, head_branch: "main", pull_requests: [] } }, "d-cs-main"));
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, head_branch: "gh-readonly-queue/main/pr-12-abc", pull_requests: [] } }, "d-cs-mg"));
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, conclusion: "failure" } }, "d-cs-fail"));
+    await w.h(event("check_suite", { action: "completed", repository, check_suite: { ...suite, app: { slug: "shrincs-review-bot" } } }, "d-cs-bot"));
     const run = { id: 99, path: ".github/workflows/site.yml", head_branch: "main", head_sha: "d".repeat(40), event: "push", status: "completed", conclusion: "success" };
     await w.h(event("workflow_run", { action: "completed", repository, workflow_run: run }, "d-wr"));
     await w.h(event("workflow_run", { action: "completed", repository, workflow_run: { ...run, head_branch: "feature" } }, "d-wr2"));
@@ -261,11 +281,25 @@ describe("webhook-ingest main", () => {
     await w.h(event("pull_request", { ...pr("opened"), repository: { full_name: "evil/repo", default_branch: "main" } }, "d-foreign"));
     expect(w.invoker.calls).toEqual([]);
     expect(w.queue.json(env.JOB_QUEUE_URL)).toEqual([]);
-    const routes = ["hygiene", "api", "jobs", "orchestrator"];
+    const routes = ["hygiene", "api", "jobs", "orchestrator", "train"];
     expect(w.logs).toStrictEqual([
       ...routes.map((route) => ({ level: "warn", msg: "webhook.foreign-repo", fields: { route } })),
       { level: "info", msg: "webhook", fields: { outcome: "accepted", routes } },
     ]);
+  });
+
+  it("sends merge-train wake-ups to TRAIN_QUEUE_URL; with the queue disabled there is no train route at all (ADR 5098)", async () => {
+    const w = world();
+    await w.h(event("pull_request", pr("synchronize"), "d-train-1"));
+    expect(w.queue.json(env.TRAIN_QUEUE_URL)).toHaveLength(1);
+    expect(w.queue.json(env.TRAIN_QUEUE_URL)[0]).toMatchObject({ kind: "pull_request.synchronize", delivery: "d-train-1" });
+    const off = world(200, { TRAIN_QUEUE_URL: "disabled" });
+    const r = await off.h(event("pull_request", pr("synchronize"), "d-train-2"));
+    expect(r.statusCode).toBe(202);
+    expect(off.queue.json(env.TRAIN_QUEUE_URL)).toEqual([]);
+    // Off is exactly the behaviour before the train existed: same routes, no extra dedup marker or log line.
+    expect(off.logs).toStrictEqual([{ level: "info", msg: "webhook", fields: { outcome: "accepted", routes: ["hygiene", "api", "jobs"] } }]);
+    expect([...off.store.objects.keys()].filter((k) => k.includes("/route/train"))).toEqual([]);
   });
 
   it("side routes and API mapping are pure", () => {
@@ -276,11 +310,58 @@ describe("webhook-ingest main", () => {
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", app: { slug: "shrincs-review-bot" } } }, cfg)).toEqual(["merge-queue"]);
     expect(sideRoutesFor("merge_group", "destroyed", {}, cfg)).toEqual([]);
     expect(sideRoutesFor("check_run", "completed", { check_run: { name: "shrincs-gate", conclusion: "success", external_id: "merge-group", pull_requests: [{ number: 42 }] } }, cfg)).toEqual(["merge-queue"]);
-    // Do not narrow check-suite routing: the consumer can resolve successful Actions suites,
-    // including legacy or otherwise incomplete webhook identities, back to a live gate.
-    expect(sideRoutesFor("check_suite", "completed", { check_suite: {} }, cfg)).toEqual(["merge-queue"]);
+    // Only successful Actions check suites on PR branches wake merge-queue (both same-repo PRs and fork PRs).
+    const okSuite = { app: { slug: "github-actions" }, conclusion: "success", head_branch: "t/TASK-1/1/FND-1", pull_requests: [] };
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: okSuite }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { ...okSuite, head_branch: "m/fix", pull_requests: [{ number: 12 }] } }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: { app: { slug: "github-actions" }, conclusion: "success" } }, cfg)).toEqual(["merge-queue"]);
+    for (const badSuite of [
+      {},
+      { ...okSuite, conclusion: "failure" },
+      { ...okSuite, conclusion: "neutral" },
+      { ...okSuite, app: { slug: "shrincs-review-bot" } },
+      { ...okSuite, app: { slug: "other" } },
+      { ...okSuite, app: null },
+      { ...okSuite, head_branch: "main" },
+      { ...okSuite, head_branch: "gh-readonly-queue/main/pr-12-abc" },
+    ]) expect(sideRoutesFor("check_suite", "completed", { repository, check_suite: badSuite }, cfg), JSON.stringify(badSuite)).toEqual([]);
+    expect(sideRoutesFor("check_suite", "requested", { check_suite: okSuite }, cfg)).toEqual([]);
+    // A commented review changes no approval; approved/dismissed reviews still wake merge-queue.
+    expect(sideRoutesFor("pull_request_review", "submitted", { review: { state: "commented" } }, cfg)).toEqual([]);
+    expect(sideRoutesFor("pull_request_review", "submitted", { review: { state: "approved" } }, cfg)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("pull_request_review", "dismissed", {}, cfg)).toEqual(["merge-queue"]);
     expect(sideRoutesFor("discussion", "created", {}, cfg)).toEqual(["orchestrator"]);
     expect(sideRoutesFor("push", null, {}, cfg)).toEqual([]);
+    // Merge train off (no `train` in the config): no train route for any event (ADR 5098).
+    for (const [e, a] of [["pull_request", "synchronize"], ["merge_group", "checks_requested"], ["check_run", "completed"]] as const) {
+      expect(sideRoutesFor(e, a, { check_run: { name: "shrincs-gate" } }, cfg), `${e}.${a}`).not.toContain("train");
+    }
+    // Merge train on: wake-ups for PR changes, reviews, the checks it reads, merge groups and pushes to the default branch.
+    const on = { ...cfg, train: true };
+    for (const a of ["opened", "reopened", "synchronize", "closed", "edited", "labeled", "unlabeled", "ready_for_review", "converted_to_draft"]) {
+      expect(sideRoutesFor("pull_request", a, {}, on), a).toContain("train");
+    }
+    for (const a of ["assigned", "review_requested", "locked"]) expect(sideRoutesFor("pull_request", a, {}, on), a).not.toContain("train");
+    expect(sideRoutesFor("pull_request_review", "submitted", {}, on)).toEqual(["merge-queue", "train"]);
+    expect(sideRoutesFor("pull_request_review", "edited", {}, on)).not.toContain("train");
+    for (const name of ["shrincs-gate", "record-pr", "ci-merge-group"]) {
+      expect(sideRoutesFor("check_run", "completed", { check_run: { name, conclusion: "failure" } }, on), name).toContain("train");
+    }
+    for (const name of ["check", "queue-build", "infra", undefined]) {
+      expect(sideRoutesFor("check_run", "completed", { check_run: { name } }, on), String(name)).not.toContain("train");
+    }
+    expect(sideRoutesFor("check_run", "created", { check_run: { name: "shrincs-gate" } }, on)).not.toContain("train");
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: {} }, on)).toEqual([]);
+    expect(sideRoutesFor("check_suite", "completed", { check_suite: okSuite }, on)).toEqual(["merge-queue"]);
+    expect(sideRoutesFor("merge_group", "checks_requested", {}, on)).toEqual(["train"]);
+    const repo = { default_branch: "main" };
+    expect(sideRoutesFor("push", null, { ref: "refs/heads/main", repository: repo }, on)).toEqual(["train"]);
+    for (const ref of ["refs/heads/gh-readonly-queue/main/pr-1-abc", "refs/heads/build/x", "refs/tags/protocol-v1", undefined]) {
+      expect(sideRoutesFor("push", null, { ref, repository: repo }, on), String(ref)).toEqual([]);
+    }
+    expect(sideRoutesFor("push", null, { ref: "refs/heads/main" }, on)).toEqual([]);
+    expect(sideRoutesFor("issue_comment", "created", {}, on)).toEqual([]);
+    expect(sideRoutesFor("discussion_comment", "created", {}, on)).toEqual(["orchestrator"]);
     expect(toApiEvent({ kind: "pull_request.opened", delivery: "d", repo: null, sender: { id: null, login: null } })).toBeNull();
   });
 });
@@ -383,7 +464,7 @@ describe("webhook-ingest dedup and replay protection", () => {
     await w.h(e);
     const h = bodyHash(e.body);
     const keys = [...w.store.objects.keys()].map((k) => k.replace("audit-bucket/", "")).sort();
-    expect(keys).toEqual([`audit/aaaaaaaa-0000-0000-0000-000000000006`, `dedup/${h}/done`, `dedup/${h}/route/api`, `dedup/${h}/route/jobs`]);
+    expect(keys).toEqual([`audit/aaaaaaaa-0000-0000-0000-000000000006`, `dedup/${h}/done`, `dedup/${h}/route/api`, `dedup/${h}/route/jobs`, `dedup/${h}/route/train`]);
     expect(w.deletes.length).toBeGreaterThan(0);
     expect(w.deletes.every((k) => k.startsWith("dedup/"))).toBe(true);
   });

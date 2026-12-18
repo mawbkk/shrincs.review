@@ -8,25 +8,31 @@
 //   --bun-tgz <path>       local copy of the pinned @oven/bun-linux-aarch64 npm tarball (default: download)
 //   --litestream <path>    local Litestream release asset (.tar.gz or bare binary), checked against pins.json
 //   --download-litestream  download the pinned Litestream asset from its official release URL
+//   --rust-api <path>      the Task API, built from this checkout (default: dist/rust-api/shrincs-api, from
+//                          `bun run package:rust-api`); refused when it comes from other sources
 import { join, resolve } from "node:path";
-import { packageHost, loadPins } from "./host.ts";
+import { RUST_API_DEFAULT, packageHost, loadPins } from "./host.ts";
 import { packageLambdas } from "./lambdas.ts";
+import { loadNodePin, packageTrain } from "./train.ts";
 import { VERSION_RE, gitVersion } from "./util.ts";
 
 export interface PackageArgs {
   version?: string;
   lambdasOnly: boolean;
   hostOnly: boolean;
+  /** Only the merge-train release (ADR 5098). */
+  trainOnly: boolean;
   lambdasDir?: string;
   out?: string;
   external: string[];
   bunTgz?: string;
   litestream?: string;
   downloadLitestream: boolean;
+  rustApi?: string;
 }
 
 export function parseArgs(argv: string[]): PackageArgs {
-  const a: PackageArgs = { lambdasOnly: false, hostOnly: false, external: [], downloadLitestream: false };
+  const a: PackageArgs = { lambdasOnly: false, hostOnly: false, trainOnly: false, external: [], downloadLitestream: false };
   for (let i = 0; i < argv.length; i++) {
     const k = argv[i] as string;
     const val = (): string => {
@@ -38,17 +44,20 @@ export function parseArgs(argv: string[]): PackageArgs {
       case "--version": a.version = val(); break;
       case "--lambdas-only": a.lambdasOnly = true; break;
       case "--host-only": a.hostOnly = true; break;
+      case "--train-only": a.trainOnly = true; break;
       case "--lambdas-dir": a.lambdasDir = val(); break;
       case "--out": a.out = val(); break;
       case "--external": a.external.push(val()); break;
       case "--bun-tgz": a.bunTgz = val(); break;
       case "--litestream": a.litestream = val(); break;
       case "--download-litestream": a.downloadLitestream = true; break;
+      case "--rust-api": a.rustApi = val(); break;
       case "--": break;
       default: throw new Error(`unknown option ${k}`);
     }
   }
-  if (a.lambdasOnly && a.hostOnly) throw new Error("--lambdas-only and --host-only are exclusive");
+  if ([a.lambdasOnly, a.hostOnly, a.trainOnly].filter(Boolean).length > 1) throw new Error("--lambdas-only, --host-only and --train-only are exclusive");
+  if (a.rustApi && (a.lambdasOnly || a.trainOnly)) throw new Error("--rust-api belongs to the API host release");
   if (a.version !== undefined && !VERSION_RE.test(a.version)) throw new Error(`bad --version ${a.version}`);
   return a;
 }
@@ -58,13 +67,20 @@ export async function main(argv: string[]): Promise<void> {
   const a = parseArgs(argv);
   const version = a.version ?? gitVersion(repoRoot);
   const out = resolve(a.out ?? join(repoRoot, "dist"));
+  if (a.trainOnly) {
+    await packageTrain({
+      repoRoot, outDir: join(out, "merge-train"), version, bunPins: loadPins(join(repoRoot, "infra", "host", "pins.json")).bun,
+      nodePin: loadNodePin(join(repoRoot, "infra", "train-host", "pins.json")), bunTgz: a.bunTgz, cacheDir: join(out, "cache"),
+    });
+    return;
+  }
   if (!a.hostOnly) {
     packageLambdas({ repoRoot, lambdasDir: resolve(a.lambdasDir ?? join(repoRoot, "infra", "lambdas")), outDir: join(out, "lambda"), version, external: a.external });
   }
   if (!a.lambdasOnly) {
     await packageHost({
       repoRoot, outDir: join(out, "api-host"), version, pins: loadPins(join(repoRoot, "infra", "host", "pins.json")),
-      bunTgz: a.bunTgz, litestream: a.litestream, downloadLitestream: a.downloadLitestream, cacheDir: join(out, "cache"),
+      bunTgz: a.bunTgz, litestream: a.litestream, downloadLitestream: a.downloadLitestream, rustApi: resolve(a.rustApi ?? join(repoRoot, RUST_API_DEFAULT)), cacheDir: join(out, "cache"),
     });
   }
 }
